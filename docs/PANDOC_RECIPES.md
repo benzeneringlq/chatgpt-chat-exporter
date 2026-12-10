@@ -81,8 +81,8 @@ variable this writer supports (`margin`, `paper`, `font`, `codefont`,
 A fenced code block whose language is `svg` and whose content is a complete
 `<svg>…</svg>` document is a diagram, not source: the exporter rewrites it to an
 Image node and the image archive rasterizes it to `images/image-NNN.png`, at up
-to 2× its `viewBox` so labels stay readable in print. Both engines then draw the
-figure. A fence that only mentions SVG, or an unclosed one, stays a code block.
+to 2× its `viewBox` so labels stay readable in print, and places it at half the
+text width. Both engines then draw the figure. A fence that only mentions SVG, or an unclosed one, stays a code block.
 
 Every message body is a `Div` with `role="user"` or `role="assistant"` (the H1
 above it carries the same role). A Lua filter can style prompts without touching

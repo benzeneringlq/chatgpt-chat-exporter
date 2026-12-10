@@ -451,9 +451,9 @@
             if (!/^svg$/i.test(language) || !svgDocument.test(value)) return null;
             try {
                 const source = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(value)}`;
-                // width is honoured by both writers, so a large diagram cannot
-                // overflow the page and a small one still reads as a figure.
-                return node('Para', [node('Image', [attr('', [], [['width', '100%']]), text('Diagram'), [source, '']])]);
+                // Half the text width keeps a diagram from taking over the page;
+                // both writers honour the attribute, so it cannot overflow either.
+                return node('Para', [node('Image', [attr('', [], [['width', '50%']]), text('Diagram'), [source, '']])]);
             } catch { return null; }
         }
         const code = (value, language = '') => svgDiagram(value, language) ||

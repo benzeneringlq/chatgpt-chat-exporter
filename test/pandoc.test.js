@@ -32,7 +32,7 @@ test('a fenced SVG diagram becomes an image resource instead of printed source',
     const diagram = nodes(blocks, 'Image')[0];
     assert.ok(diagram, 'the diagram is an Image node');
     assert.equal(decodeURIComponent(diagram.c[2][0].replace(/^data:image\/svg\+xml;charset=utf-8,/, '')), svg);
-    assert.deepEqual(diagram.c[0][2], [['width', '100%']], 'the figure is told its width, so neither writer lets it overflow');
+    assert.deepEqual(diagram.c[0][2], [['width', '50%']], 'half the text width, and neither writer lets it overflow');
     assert.deepEqual(blocks.map(item => item.t), ['Para', 'Para', 'Para']);
 });
 
