@@ -28,3 +28,35 @@ test('release packaging removes stale files and checksums every distributed file
     execFileSync(process.execPath, ['scripts/package-release.js'], { cwd: root });
     assert.equal(fs.readFileSync(path.join(destination, 'SHA256SUMS'), 'utf8'), sums);
 });
+
+function relativeLinks(markdown) {
+    const withoutCode = markdown
+        .replace(/^```[^\n]*\n[\s\S]*?^```\s*$/gm, '')
+        .replace(/^~~~[^\n]*\n[\s\S]*?^~~~\s*$/gm, '')
+        .replace(/`+[^`]*`+/g, '');
+    const targets = [];
+    for (const match of withoutCode.matchAll(/!?\[[^\]]*\]\(\s*(<[^>]*>|[^)\s]+)(?:\s+["'][^"']*["'])?\s*\)/g)) {
+        targets.push(match[1].replace(/^<|>$/g, ''));
+    }
+    for (const match of withoutCode.matchAll(/^\[[^\]]+\]:\s*(\S+)/gm)) targets.push(match[1]);
+    return targets.filter(target => target && !target.startsWith('#') && !target.startsWith('//')
+        && !/^[a-z][a-z0-9+.-]*:/i.test(target));
+}
+
+test('packaged Markdown keeps every relative link inside the package', () => {
+    const root = path.resolve(__dirname, '..');
+    const destination = path.join(root, 'dist', `chatgpt-chat-exporter-v${version}`);
+    execFileSync(process.execPath, ['scripts/package-release.js'], { cwd: root });
+    const markdownFiles = fs.readdirSync(destination, { recursive: true, withFileTypes: true })
+        .filter(entry => entry.isFile() && entry.name.endsWith('.md'))
+        .map(entry => path.relative(destination, path.join(entry.parentPath, entry.name)).split(path.sep).join('/'));
+    assert.ok(markdownFiles.includes('README.md'), 'README.md is packaged');
+    for (const file of markdownFiles) {
+        for (const link of relativeLinks(fs.readFileSync(path.join(destination, file), 'utf8'))) {
+            let target = link.split('#')[0];
+            try { target = decodeURIComponent(target); } catch { /* keep the raw target */ }
+            target = path.posix.normalize(path.posix.join(path.posix.dirname(file), target));
+            assert.ok(fs.existsSync(path.join(destination, target)), `${file} links to missing ${link}`);
+        }
+    }
+});
