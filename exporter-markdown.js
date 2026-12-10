@@ -7,6 +7,8 @@
     // Set to false to omit ChatGPT's per-answer reasoning/progress updates.
     const INCLUDE_REASONING = true;
 
+
+
     (function initChatExporterEngine(root, factory) {
         const engine = factory();
 
@@ -20,7 +22,47 @@
     })(typeof globalThis !== 'undefined' ? globalThis : this, function buildChatExporterEngine() {
         'use strict';
 
-        const ENGINE_VERSION = '1.2.5';
+        const ENGINE_VERSION = '1.3.0';
+
+        function pandocWriter() {
+            const writer = globalThis.ChatExporterPandoc ||
+                (typeof module !== 'undefined' && module.exports ? require('./pandoc-writer') : null);
+            if (!writer) throw new Error('Use exporter-pandoc.js to export Pandoc JSON.');
+            return writer;
+        }
+
+        const imageArchives = new WeakMap();
+        const imageAuthStates = new WeakMap();
+
+        function createImageArchive(doc, options) {
+            const api = globalThis.ChatExporterImageArchive ||
+                (typeof module !== 'undefined' && module.exports ? require('./image-archive') : null);
+            if (!api) throw new Error('Use exporter-pandoc.js to export an image archive.');
+            const budget = createImageBudget(options);
+            const win = getWindow(doc);
+            return api.create({
+                perImage: budget.perImage, total: budget.remaining,
+                decode: win?.atob?.bind(win) || globalThis.atob,
+                prefix: `${MARKER_PREFIX}ASSET_`,
+                onProgress: (done, total, messages) => emitSafely(options, {
+                    phase: 'attachments', messages, percent: total ? Math.round(100 * done / total) : 100,
+                    lastPreview: `Image ${done} of ${total}`
+                })
+            });
+        }
+
+        function contentHas(content, value) {
+            return (Array.isArray(content) ? JSON.stringify(content) : String(content || '')).includes(value);
+        }
+
+        function contentText(content) {
+            return Array.isArray(content) ? pandocWriter().plainText(content) : String(content || '');
+        }
+
+        function appendContent(message, content) {
+            if (Array.isArray(message.content)) message.content.push(...content);
+            else message.content = `${message.content}${content}`.trim();
+        }
 
         // Pixels of slack when deciding the scroll container has reached its end.
         const BOTTOM_TOLERANCE = 4;
@@ -624,6 +666,20 @@
             // only copy, so short prompts and images vanished (issues #40, #43).
             queryAll(clone, 'button').forEach(button => {
                 if (button.closest('pre, code, [data-chat-exporter-ui]')) return;
+                // Generative UI choices are answer content, unlike action buttons.
+                // Keep their visible label and current state as a static snapshot.
+                if (matches(button, '[role="radio"], [role="checkbox"]')) {
+                    const label = getText(button).trim() || button.getAttribute('aria-label') || '';
+                    if (label) {
+                        const selected = button.getAttribute('aria-checked') === 'true';
+                        const marker = button.getAttribute('role') === 'radio'
+                            ? (selected ? '●' : '○') : (selected ? '☑' : '☐');
+                        const paragraph = clone.ownerDocument.createElement('p');
+                        paragraph.textContent = `${marker} ${label}`;
+                        button.replaceWith(paragraph);
+                        return;
+                    }
+                }
                 if (matches(button, '[data-user-message-bubble]') || button.querySelector(BUTTON_CONTENT_SELECTOR)) {
                     button.replaceWith(...button.childNodes);
                     return;
@@ -920,8 +976,31 @@
         // selected image and its thumbnail.
         const DUPLICATE_MEDIA = Object.freeze({});
 
+        // Source favicons are UI decoration, not conversation pictures. Never use
+        // image size alone: a small image can still be meaningful answer content.
+        function isDecorativeImage(element) {
+            if (element?.tagName?.toLowerCase() !== 'img' || element.closest('pre, code')) return false;
+            if (element.getAttribute('aria-hidden') === 'true' || ['presentation', 'none'].includes(element.getAttribute('role'))) return true;
+            const signal = [getClassName(element), element.getAttribute('data-testid'), element.getAttribute('alt')].filter(Boolean).join(' ');
+            if (/(?:^|[\s_-])(?:favicon|site-icon|source-icon)(?:$|[\s_-])/i.test(signal)) return true;
+            try {
+                const source = new URL(directMediaSource(element), element.ownerDocument.defaultView.location.href);
+                if (/\/(?:favicon(?:\.[a-z0-9]+)?|favicons?)(?:\/|$)/i.test(source.pathname) || source.hostname === 'www.google.com' && source.pathname === '/s2/favicons') return true;
+            } catch { /* DOM evidence below still applies to non-URL images. */ }
+            const citation = element.closest('[data-assistant-sources-payload], [data-content-reference-type], [data-testid*="citation"], [data-testid*="source-pill"], .citation, .source-citation');
+            if (citation && normalizeWhitespace(citation.textContent)) return true;
+            return false;
+        }
+
         function mediaSource(element, budget) {
             const direct = directMediaSource(element);
+            if (budget.archive) {
+                return budget.archive.register({
+                    source: String(element.src || direct), element,
+                    name: element.getAttribute('alt') || element.getAttribute('aria-label') ||
+                        (element.tagName.toLowerCase() === 'canvas' ? 'Canvas or chart' : 'Image')
+                });
+            }
             // Re-drawing a blob image through a canvas as PNG made a 1.7 MB
             // generated image 2.3 MB, and 20 of them spent the whole image budget
             // before the uploads (verified live 2026-09-27). An export that can
@@ -954,6 +1033,10 @@
             originalMedia.forEach((element, index) => {
                 const cloneElement = clonedMedia[index];
                 if (!cloneElement) return;
+                if (isDecorativeImage(element)) {
+                    sources.set(cloneElement, DUPLICATE_MEDIA);
+                    return;
+                }
                 const direct = directMediaSource(element);
                 if (/^blob:/i.test(direct)) {
                     if (blobs.has(direct)) {
@@ -1400,6 +1483,7 @@
         }
 
         function renderReferences(citations, format) {
+            if (format === 'pandoc') return pandocWriter().references(citations);
             if (!citations.length) return '';
 
             if (format === 'markdown') {
@@ -1420,6 +1504,25 @@
             annotatePreWrapElements(element, clone);
             const mediaSources = annotateMediaSources(element, clone, options.imageBudget || createImageBudget(options));
             const citations = collectCitations(clone);
+            if (format === 'pandoc') {
+                // Preserve document nodes before any Markdown/HTML serialization.
+                queryAll(clone, '[data-assistant-sources-payload]').forEach(element => {
+                    if (element.getAttribute('data-content-reference-type') === 'sources_footnote') {
+                        element.remove(); return;
+                    }
+                    if (!matches(element, 'button')) return;
+                    const span = clone.ownerDocument.createElement('span');
+                    span.setAttribute('data-assistant-sources-payload', element.getAttribute('data-assistant-sources-payload'));
+                    element.replaceWith(span);
+                });
+                removeUiElements(clone);
+                if (options.stripMessageMetadata) queryAll(clone, MESSAGE_TIMESTAMP_SELECTOR).forEach(node => node.remove());
+                return [...pandocWriter().fromDom(clone, {
+                    mediaSources, extractCodeBlock, texFromNode, isDisplayMath,
+                    isMathElement: element => matches(element, MATH_ROOT_SELECTOR),
+                    isVerbatimTextElement, preWrapText, sourceReferenceItems
+                }), ...renderReferences(citations, format)];
+            }
             processSourceReferences(clone, format, replacements);
             // Cards implemented as buttons disappear with the rest of the UI if
             // they are not converted first (issue #32).
@@ -1623,7 +1726,7 @@
             if (messageId) message.providerMessageId = messageId;
             if (timestamp) Object.assign(message, timestamp);
             state.messages.push(message);
-            state.lines = (state.lines || 0) + String(content).split('\n').length;
+            state.lines = (state.lines || 0) + contentText(content).split('\n').length;
             return true;
         }
 
@@ -1658,7 +1761,7 @@
         }
 
         function buildConversation(doc, provider, options, messages) {
-            return {
+            const conversation = {
                 version: ENGINE_VERSION,
                 provider: provider.id,
                 providerLabel: provider.assistantName,
@@ -1668,6 +1771,9 @@
                 date: formatDate(options.date || new Date()),
                 messages
             };
+            if (options.imageBudget?.archive) imageArchives.set(conversation, options.imageBudget.archive);
+            if (options.imageBudget?.archive && options.chatGptAuth) imageAuthStates.set(conversation, options.chatGptAuth);
+            return conversation;
         }
 
         function chatGptConversationId(doc) {
@@ -2017,6 +2123,15 @@
             return /^[\x20-\x7e]+$/.test(inner) && /^\s*[A-Za-z_$][\w$]*\s*(?:\??\.|\(|\[)/.test(inner);
         }
 
+        // CommonMark starts an indented code block only after a blank line; a
+        // four-space continuation of the paragraph above it is that paragraph's.
+        function afterBlankLine(source, at) {
+            if (at === 0) return true;
+            const before = source.slice(0, at - 1);
+            const lineStart = before.lastIndexOf('\n') + 1;
+            return before.slice(lineStart).trim() === '';
+        }
+
         function parseDil(source) {
             const root = { name: '', attributes: new Map(), children: [] };
             const stack = [root];
@@ -2038,6 +2153,24 @@
                     const fence = /^[ \t]*(`{3,}|~{3,})/.exec(line);
                     if (fence) {
                         const end = dilFenceEnd(source, at, fence[1]);
+                        text += source.slice(at, end);
+                        at = end;
+                        continue;
+                    }
+                    // An indented block is code too (CommonMark), and layout gives
+                    // code no fence. Reading it as interface source rewrote `<box>`
+                    // examples and flattened their indentation. Indentation inside
+                    // an element is layout, so only a run at the top level counts,
+                    // and CommonMark requires a blank line before it.
+                    if (stack.length === 1 && /^(?: {4,}|\t)/.test(line) && afterBlankLine(source, at)) {
+                        let end = at;
+                        while (end < source.length) {
+                            const next = source.indexOf('\n', end);
+                            const stop = next < 0 ? source.length : next;
+                            const body = source.slice(end, stop);
+                            if (body.trim() && !/^(?: {4,}|\t)/.test(body)) break;
+                            end = next < 0 ? source.length : next + 1;
+                        }
                         text += source.slice(at, end);
                         at = end;
                         continue;
@@ -2304,6 +2437,22 @@
             const parsed = parseDil(source);
             if (!parsed.evidence) return source;
             return tidyDilMarkdown(parsed.nodes.map(renderDilNode).join(''));
+        }
+
+        // The converter reads an interface reply's prose back out of its program.
+        // A program whose parts hold no prose at all — a frame around an image,
+        // say — leaves nothing to export, and the rendered page is then the only
+        // source that shows what the reader saw. This is the one case where the
+        // export cannot trust the record: it keeps the turn's position with an
+        // explicit note, never the program or an empty reply. Ordinary replies,
+        // stored fallbacks and code that mentions component tags are never
+        // flagged, so a payload-first export still needs no page.
+        function needsRenderedContent(message) {
+            if (message?.author?.role !== 'assistant') return false;
+            if (fallbackMessages.has(message)) return false;
+            const source = payloadContentText(message.content);
+            if (!source || !mayHoldDilSource(source)) return false;
+            return renderDilSource(source).trim() === '';
         }
 
         function activePayloadMessages(payload) {
@@ -2594,6 +2743,7 @@
         // serves uploads from signed URLs that expire, so the stored copy is still
         // the only one that lasts.
         function embeddedPageImageCount(content, format) {
+            if (format === 'pandoc') return pandocWriter().embeddedImageCount(content);
             const pattern = format === 'markdown' ? /!\[[^\]]*\]\(data:image\//g : /<img class="exported-media" src="data:image\//g;
             return (String(content || '').match(pattern) || []).length;
         }
@@ -2696,7 +2846,7 @@
                 // the visible answer. They are not separate conversation turns,
                 // but dropping them loses content the reader can inspect in the UI.
                 if (role === 'assistant' && isMainPayloadMessage(entry, media) && !mainEntries.has(entry)) {
-                    appendPending(payloadContentText(message.content));
+                    if (!needsRenderedContent(message)) appendPending(payloadContentText(message.content));
                     return;
                 }
 
@@ -2781,7 +2931,7 @@
             return Array.from(descriptors.values());
         }
 
-        async function fetchWithTimeout(doc, input, init = {}, timeout = METADATA_FETCH_TIMEOUT, consume = readJsonBody) {
+        async function fetchWithTimeout(doc, input, init = {}, timeout = METADATA_FETCH_TIMEOUT, consume = readJsonBody, onFailure) {
             const win = getWindow(doc);
             const fetcher = win?.fetch?.bind(win);
             if (typeof fetcher !== 'function' || !Number.isFinite(timeout) || timeout <= 0) return null;
@@ -2795,6 +2945,7 @@
             const deadline = new Promise(resolve => {
                 timer = setTimer(() => {
                     expired = true;
+                    onFailure?.('TIMEOUT');
                     controller?.abort();
                     resolve(null);
                 }, timeout);
@@ -2820,6 +2971,7 @@
                     return { ok: response.ok, status: response.status, headers: response.headers, body };
                 })()]);
             } catch (error) {
+                onFailure?.(expired ? 'TIMEOUT' : 'NETWORK_ERROR');
                 return null;
             } finally {
                 clearTimer(timer);
@@ -3215,12 +3367,28 @@
             }
         }
 
-        async function readImageBody(response, maxBytes) {
+        async function readImageBody(response, maxBytes, onFailure) {
             if (!response.ok) return null;
             const contentType = String(response.headers?.get?.('content-type') || '');
-            if (/application\/json/i.test(contentType)) return readJsonBody(response);
+            if (/application\/json/i.test(contentType)) {
+                if (!onFailure) return readJsonBody(response);
+                // Resolver metadata has a separate cap from the image itself.
+                const bytes = await readImageBody({
+                    ok: response.ok, body: response.body,
+                    headers: { get: name => name.toLowerCase() === 'content-type' ? 'application/octet-stream' : response.headers?.get?.(name) },
+                    arrayBuffer: () => response.arrayBuffer()
+                }, 1024 * 1024, () => onFailure('INVALID_IMAGE'));
+                if (!bytes) return null;
+                try {
+                    const value = JSON.parse(new TextDecoder().decode(bytes));
+                    if (!value || typeof value !== 'object') { onFailure('INVALID_IMAGE'); return null; }
+                    return value;
+                }
+                catch { onFailure('INVALID_IMAGE'); return null; }
+            }
             const declaredSize = Number(response.headers?.get?.('content-length') || 0);
             if (declaredSize > maxBytes) {
+                onFailure?.('IMAGE_TOO_LARGE');
                 await response.body?.cancel?.();
                 return null;
             }
@@ -3237,6 +3405,7 @@
                         if (done) break;
                         size += value.byteLength;
                         if (size > maxBytes) {
+                            onFailure?.('IMAGE_TOO_LARGE');
                             await reader.cancel();
                             return null;
                         }
@@ -3254,55 +3423,206 @@
                 }
             }
             const bytes = new Uint8Array(await response.arrayBuffer());
+            if (bytes.byteLength > maxBytes) onFailure?.('IMAGE_TOO_LARGE');
             return bytes.byteLength <= maxBytes ? bytes : null;
         }
 
         async function fetchEmbeddedImage(doc, descriptor, options) {
-            if (!descriptor.fileId) return null;
+            const fail = (code, status) => { options.onImageFailure?.(code, status); return null; };
+            if (!descriptor.fileId) return fail('UNSUPPORTED_SOURCE');
             let timeout = attachmentRequestTimeout(doc, options);
-            if (timeout <= 0) return null;
+            if (timeout <= 0) return fail('DEADLINE');
             const maxBytes = options.maxEmbeddedImageBytes ?? MAX_EMBEDDED_IMAGE_BYTES;
             const endpoint = `/backend-api/files/download/${encodeURIComponent(descriptor.fileId)}?inline=true`;
             // The same private API behind the same session: without the bearer
             // token this hands back the signed-out shape rather than the file.
             let response = await fetchWithTimeout(doc, endpoint, {
                 headers: chatGptAuthHeaders(options.chatGptAuth)
-            }, timeout, response => readImageBody(response, maxBytes));
-            if (!response?.ok) return null;
+            }, timeout, response => readImageBody(response, maxBytes, options.onImageFailure), options.onImageFailure);
+            if (!response) return null;
+            if (!response.ok) return fail('HTTP_ERROR', response.status);
+            if (options.rawImage && response.body === null) return null;
 
             let contentType = String(response.headers?.get?.('content-type') || '');
             if (/application\/json/i.test(contentType)) {
                 const metadata = response.body;
                 // This endpoint reports failure as HTTP 200 with an error envelope,
                 // so response.ok says nothing about whether a file came back.
-                if (metadata?.status === 'error') return null;
+                if (metadata?.status === 'error') return fail('HTTP_ERROR');
                 const downloadUrl = metadata?.download_url || metadata?.downloadUrl || metadata?.url;
-                if (!downloadUrl || !isSafeRemoteImageSource(downloadUrl) || new URL(downloadUrl).protocol !== 'https:') return null;
+                if (!downloadUrl || !isSafeRemoteImageSource(downloadUrl) || new URL(downloadUrl).protocol !== 'https:') return fail('UNSUPPORTED_SOURCE');
 
                 // The link points at a signed CDN URL. Sending the bearer token
                 // there would hand the reader's ChatGPT credentials to a
                 // third-party host, so only a same-origin hop stays authenticated.
                 const sameOrigin = isSameOrigin(doc, downloadUrl);
                 timeout = attachmentRequestTimeout(doc, options);
-                if (timeout <= 0) return null;
+                if (timeout <= 0) return fail('DEADLINE');
                 response = await fetchWithTimeout(doc, downloadUrl, sameOrigin
                     ? { credentials: 'include', headers: chatGptAuthHeaders(options.chatGptAuth) }
-                    : { credentials: 'omit', redirect: 'follow' }, timeout, response => readImageBody(response, maxBytes));
-                if (!response?.ok) return null;
+                    : { credentials: 'omit', redirect: 'follow' }, timeout, response => readImageBody(response, maxBytes, options.onImageFailure), options.onImageFailure);
+                if (!response) return null;
+                if (!response.ok) return fail('HTTP_ERROR', response.status);
                 contentType = String(response.headers?.get?.('content-type') || '');
             }
 
-            const mimeType = contentType && !/^application\/octet-stream(?:;|$)/i.test(contentType)
-                ? imageMimeType(contentType) : imageMimeType(descriptor.mimeType);
-            if (!mimeType) return null;
+            const rawType = String(contentType && !/^application\/octet-stream(?:;|$)/i.test(contentType) ? contentType : descriptor.mimeType || '').split(';')[0].trim().toLowerCase();
+            const mimeType = options.rawImage && rawType === 'image/svg+xml' ? rawType : imageMimeType(rawType);
+            if (!mimeType) return fail('UNSUPPORTED_TYPE');
             const declaredSize = Number(response.headers?.get?.('content-length') || 0);
-            if (declaredSize > maxBytes) return null;
+            if (declaredSize > maxBytes) return fail('IMAGE_TOO_LARGE');
 
             const bytes = response.body;
             if (!(bytes instanceof Uint8Array)) return null;
-            if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) return null;
+            if (bytes.byteLength === 0) return fail('INVALID_IMAGE');
+            if (bytes.byteLength > maxBytes) return fail('IMAGE_TOO_LARGE');
+            if (options.rawImage) return { data: bytes, size: bytes.byteLength, mimeType };
             const dataUrl = bytesToDataUrl(bytes, mimeType, doc);
             return dataUrl ? { dataUrl, size: bytes.byteLength } : null;
+        }
+
+        function canvasImageBytes(element, doc, options, maxBytes) {
+            const win = getWindow(doc);
+            const timeout = attachmentRequestTimeout(doc, options);
+            if (timeout <= 0) return Promise.resolve({ error: 'DEADLINE' });
+            const width = element?.naturalWidth || element?.width || 0;
+            const height = element?.naturalHeight || element?.height || 0;
+            if (!width || !height) return Promise.resolve({ error: 'CANVAS_UNAVAILABLE' });
+            if (!Number.isFinite(width * height) || width * height > (options.maxCanvasPixels ?? 16 * 1024 * 1024)) return Promise.resolve({ error: 'PIXEL_LIMIT' });
+            return new Promise(resolve => {
+                let temporary = null;
+                let settled = false;
+                const finish = result => {
+                    if (settled) return;
+                    settled = true;
+                    win.clearTimeout(timer);
+                    if (temporary) { temporary.width = 0; temporary.height = 0; }
+                    resolve(result);
+                };
+                const timer = win.setTimeout(() => finish({ error: 'TIMEOUT' }), timeout);
+                try {
+                    let canvas = element;
+                    if (element.tagName.toLowerCase() !== 'canvas') {
+                        canvas = temporary = doc.createElement('canvas');
+                        canvas.width = width; canvas.height = height;
+                        const context = canvas.getContext('2d');
+                        if (!context) { finish({ error: 'CANVAS_UNAVAILABLE' }); return; }
+                        context.drawImage(element, 0, 0, width, height);
+                    }
+                    canvas.toBlob(async blob => {
+                        if (settled) return;
+                        if (!blob) { finish({ error: 'CANVAS_UNAVAILABLE' }); return; }
+                        if (blob.size > maxBytes) { finish({ error: 'IMAGE_TOO_LARGE' }); return; }
+                        try {
+                            const data = new Uint8Array(await blob.arrayBuffer());
+                            finish({ data, size: data.byteLength, mimeType: 'image/png' });
+                        } catch { finish({ error: 'CANVAS_UNAVAILABLE' }); }
+                    }, 'image/png');
+                } catch { finish({ error: 'CANVAS_UNAVAILABLE' }); }
+            });
+        }
+
+        // SVG is decoded only in an image context, never inserted as document
+        // markup. Archive a static PNG so neither Typst nor the reader needs to run
+        // browser code. Object URLs and temporary elements are always released.
+        function svgImageBytes(bytes, doc, options, maxBytes) {
+            if (bytes.byteLength > maxBytes) return Promise.resolve({ error: 'IMAGE_TOO_LARGE' });
+            const win = getWindow(doc);
+            const timeout = attachmentRequestTimeout(doc, options);
+            if (timeout <= 0) return Promise.resolve({ error: 'DEADLINE' });
+            return new Promise(resolve => {
+                let url; let settled = false;
+                const image = new win.Image();
+                const finish = result => {
+                    if (settled) return;
+                    settled = true;
+                    win.clearTimeout(timer);
+                    image.onload = image.onerror = null;
+                    if (url) win.URL.revokeObjectURL(url);
+                    resolve(result);
+                };
+                const timer = win.setTimeout(() => finish({ error: 'TIMEOUT' }), timeout);
+                image.onload = async () => {
+                    const result = await canvasImageBytes(image, doc, options, maxBytes);
+                    finish(result);
+                };
+                image.onerror = () => finish({ error: 'INVALID_IMAGE' });
+                try {
+                    url = win.URL.createObjectURL(new win.Blob([bytes], { type: 'image/svg+xml' }));
+                    image.src = url;
+                } catch { finish({ error: 'CANVAS_UNAVAILABLE' }); }
+            });
+        }
+
+        async function fetchArchiveImage(doc, descriptor, options, maxBytes) {
+            let error = 'NETWORK_ERROR';
+            let status;
+            const imageOptions = { ...options, rawImage: true, maxEmbeddedImageBytes: maxBytes,
+                onImageFailure: (code, responseStatus) => { error = code; status = responseStatus; } };
+            let source = descriptor.source || '';
+            let fileId = descriptor.fileId;
+            if (/^data:image\/svg\+xml(?:[;,])/i.test(source)) {
+                if (source.length > maxBytes * 4 + 256) return { error: 'IMAGE_TOO_LARGE' };
+                const comma = source.indexOf(',');
+                try {
+                    const body = source.slice(comma + 1);
+                    const data = /;base64$/i.test(source.slice(0, comma))
+                        ? Uint8Array.from(getWindow(doc).atob(body.replace(/\s/g, '')), character => character.charCodeAt(0))
+                        : new TextEncoder().encode(decodeURIComponent(body));
+                    return svgImageBytes(data, doc, options, maxBytes);
+                } catch { return { error: 'INVALID_IMAGE' }; }
+            }
+            const pointer = /^(?:sediment|file-service):\/\/(file[-_][a-z0-9_-]+)$/i.exec(source);
+            if (pointer) { fileId ||= pointer[1]; source = ''; }
+            if (source && !/^[a-z][a-z0-9+.-]*:/i.test(source)) {
+                try { source = new URL(source, getWindow(doc).location.href).href; } catch { return { error: 'UNSUPPORTED_SOURCE' }; }
+            }
+            if (source && (isSafeRemoteImageSource(source) || (descriptor.element && isPageBlob(source, descriptor.element)))) {
+                const timeout = attachmentRequestTimeout(doc, options);
+                if (timeout <= 0) return { error: 'DEADLINE' };
+                const sameOrigin = /^https?:/i.test(source) && isSameOrigin(doc, source);
+                const response = await fetchWithTimeout(doc, source,
+                    sameOrigin ? { credentials: 'include', redirect: 'error', headers: chatGptAuthHeaders(options.chatGptAuth) }
+                        : { credentials: 'omit', redirect: 'follow' }, timeout,
+                    response => readImageBody(response, maxBytes, imageOptions.onImageFailure), imageOptions.onImageFailure);
+                if (response && !response.ok) { error = 'HTTP_ERROR'; status = response.status; }
+                if (response?.ok && response.body instanceof Uint8Array) {
+                    if (/^image\/svg\+xml(?:;|$)/i.test(response.headers?.get?.('content-type') || '')) return svgImageBytes(response.body, doc, options, maxBytes);
+                    const mimeType = imageMimeType(response.headers?.get?.('content-type')) || imageMimeType(descriptor.mimeType);
+                    if (mimeType && response.body.byteLength) return { data: response.body, size: response.body.byteLength, mimeType };
+                    error = mimeType ? 'INVALID_IMAGE' : 'UNSUPPORTED_TYPE';
+                }
+                if (response?.ok && !(response.body instanceof Uint8Array) && error === 'NETWORK_ERROR') error = 'UNSUPPORTED_TYPE';
+            } else if (source) error = 'UNSUPPORTED_SOURCE';
+            if (fileId) {
+                const result = await fetchEmbeddedImage(doc, { ...descriptor, fileId }, imageOptions);
+                if (result) return result.mimeType === 'image/svg+xml' ? svgImageBytes(result.data, doc, options, maxBytes) : result;
+            }
+            if (descriptor.element && !['IMAGE_TOO_LARGE', 'DEADLINE'].includes(error)) {
+                const result = await canvasImageBytes(descriptor.element, doc, options, maxBytes);
+                if (result.data || descriptor.element.tagName.toLowerCase() === 'canvas') return result;
+            }
+            return { error: source || fileId ? error : 'UNSUPPORTED_SOURCE', status };
+        }
+
+        function setImageCompleteness(conversation, archive) {
+            conversation.messagesComplete ??= conversation.complete !== false;
+            conversation.failedImages = archive.failedCount;
+            conversation.imagesComplete = archive.failedCount === 0;
+            conversation.complete = conversation.messagesComplete && conversation.imagesComplete;
+        }
+
+        async function preparePandocImages(conversation, doc, options) {
+            const archive = imageArchives.get(conversation) || createImageArchive(doc, options);
+            imageArchives.set(conversation, archive);
+            let deadline;
+            await archive.prepare(conversation.messages, (descriptor, maxBytes) => {
+                deadline ??= attachmentDeadline(doc, options, archive.count, options.metadataDeadline ?? Infinity);
+                return fetchArchiveImage(doc, descriptor, { ...options, metadataDeadline: deadline,
+                    chatGptAuth: imageAuthStates.get(conversation) || options.chatGptAuth }, maxBytes);
+            });
+            imageAuthStates.delete(conversation);
+            setImageCompleteness(conversation, archive);
         }
 
         // Embeds the images a sweep deferred (see mediaSource): the blob's own
@@ -3314,7 +3634,7 @@
             budget.deferred = null;
             const win = getWindow(doc);
             const until = now(win) + PAGE_MEDIA_MAX_DURATION;
-            const tokens = Array.from(deferred.keys()).filter(token => messages.some(message => String(message.content).includes(token)));
+            const tokens = Array.from(deferred.keys()).filter(token => messages.some(message => contentHas(message.content, token)));
             const resolved = new Map();
             for (const [index, token] of tokens.entries()) {
                 const { url, element } = deferred.get(token);
@@ -3335,6 +3655,10 @@
                 onImage?.(index + 1, tokens.length);
             }
             messages.forEach(message => {
+                if (format === 'pandoc') {
+                    message.content = pandocWriter().replaceMedia(message.content, resolved);
+                    return;
+                }
                 let content = String(message.content);
                 resolved.forEach((dataUrl, token) => {
                     if (!content.includes(token)) return;
@@ -3365,13 +3689,22 @@
             const isInterfaceCandidate = !isUser && !fallbackMessages.has(message) &&
                 entry.message?.author?.role === 'assistant' && !isAsyncPayloadResult(entry.message);
             const readable = isInterfaceCandidate ? renderDilSource(source) : source;
-            const text = resolvePayloadCitations(readable, message, format);
+            // Interface source the converter cannot read back — a program whose
+            // parts hold no prose — leaves the rendered page as the only source.
+            // The turn keeps its position with an explicit note instead of
+            // exporting an empty reply or the program itself.
+            const unresolvedRenderedContent = needsRenderedContent(message);
+            const text = unresolvedRenderedContent
+                ? 'Interactive content could not be captured from the page. Open the original conversation to view it.'
+                : resolvePayloadCitations(readable, message, format === 'pandoc' ? 'markdown' : format);
             // No text is not the same as no message: an image-only turn carries its
             // content in attachments, which the caller appends.
             const allowEmpty = options.allowEmpty === true;
             if (!text && !allowEmpty) return null;
 
-            const content = !text ? '' : (format === 'markdown'
+            const content = format === 'pandoc'
+                ? (text ? pandocWriter().fromMarkdown(text) : [])
+                : !text ? '' : (format === 'markdown'
                 ? closeOpenFence(text)
                 : text.split(/\n{2,}/).map(block => `<p>${sanitizeHtml(block).replace(/\n/g, '<br>')}</p>`).join(''));
 
@@ -3382,9 +3715,10 @@
                 source: 'payload',
                 // Retained for one release so anything reading the old flag keeps
                 // working; `source` is the field to use.
-                recovered: true,
+                recovered: !unresolvedRenderedContent,
                 content
             };
+            if (unresolvedRenderedContent) exported.unresolvedRenderedContent = true;
 
             // The payload carries create_time, so a recovered message has no reason
             // to be the only one in the file without a timestamp.
@@ -3421,7 +3755,7 @@
                     allowEmpty: payloadAttachmentDescriptors(native).length > 0
                 });
                 if (!message) return;
-                message.content += renderReferences(payloadCitations(native), format);
+                appendContent(message, renderReferences(payloadCitations(native), format));
                 message.providerMessageId = String(entry.message.id || entry.nodeId);
 
                 const target = indexOfEntry.get(entry);
@@ -3435,6 +3769,7 @@
                 }
                 conversation.messages.splice(insertAt, 0, message);
                 positionOf.set(message, target);
+                if (message.unresolvedRenderedContent) return;
                 matches.set(message, entry);
                 represented.add(entry);
                 recovered++;
@@ -3473,8 +3808,12 @@
 
                 message.variant = true;
                 message.recovered = false;
+                if (message.unresolvedRenderedContent) {
+                    conversation.unresolvedRenderedContent = (conversation.unresolvedRenderedContent || 0) + 1;
+                    conversation.complete = false;
+                }
                 const note = 'Earlier version (replaced by a regeneration or edit)';
-                message.content = format === 'markdown'
+                message.content = format === 'pandoc' ? [...pandocWriter().fromMarkdown(`*${note}*`), ...message.content] : format === 'markdown'
                     ? `*${note}*\n\n${message.content}`
                     : `<p><em>${sanitizeHtml(note)}</em></p>${message.content}`;
 
@@ -3495,12 +3834,20 @@
         }
 
         function appendMessageEnrichment(message, markdown, html, needle) {
-            if (needle && message.content.includes(needle)) return;
+            if (needle && contentHas(message.content, needle)) return;
+            if (Array.isArray(message.content)) {
+                message.content.push(...pandocWriter().fromMarkdown(markdown || ''));
+                return;
+            }
             message.content = `${message.content}${message.content ? '\n\n' : ''}${markdown !== null ? markdown : html}`.trim();
         }
 
         function prependReasoning(message, recap, format) {
-            if (!recap || message.content.includes(recap)) return;
+            if (!recap || contentHas(message.content, recap)) return;
+            if (format === 'pandoc') {
+                message.content.unshift({ t: 'BlockQuote', c: pandocWriter().fromMarkdown(`**Reasoning / progress:**\n\n${recap}`) });
+                return;
+            }
 
             const body = sanitizeHtml(recap).replace(/\n/g, '<br>\n');
             const markup = format === 'markdown'
@@ -3520,13 +3867,18 @@
         // DOM already provides natively and which the payload would require a
         // markdown parser to produce.
         async function renderConversationFromPayload(payload, doc, provider, options) {
-            const format = 'markdown';
+            const format = options.format === 'pandoc' ? 'pandoc' : 'markdown';
             const entries = await hydrateDeepResearchEntries(activePayloadMessages(payload), doc, options);
             // Rendering from the record is the only way to see what ChatGPT
             // stores as tool replies — generated images and charts — so here
             // they are content.
             const mainEntries = mainPayloadMessages(entries, true);
             if (mainEntries.length === 0) return null;
+
+            if (entries.some(entry => isMainPayloadMessage(entry, true) && needsRenderedContent(payloadRenderableMessage(entry.message)))) {
+                console.info('[Chat Exporter] Interactive components need their rendered page content; reading the page instead of exporting component source.');
+                return null;
+            }
 
             const recaps = payloadReasoningRecaps(entries, true);
             const messages = [];
@@ -3554,6 +3906,12 @@
                     }
                     if (descriptor.kind !== 'image') {
                         appendMessageEnrichment(message, `[File: ${name}]`, null, name);
+                        continue;
+                    }
+
+                    if (format === 'pandoc') {
+                        const token = imageBudget.archive.register({ ...descriptor, name });
+                        message.content.push(...pandocWriter().imageBlocks(name, token));
                         continue;
                     }
 
@@ -3585,11 +3943,11 @@
 
                 const citations = payloadCitations(payloadRenderableMessage(entry.message));
                 if (citations.length > 0) {
-                    message.content = `${message.content}${renderReferences(citations, format)}`.trim();
+                    appendContent(message, renderReferences(citations, format));
                 }
 
                 if (message.senderType === 'assistant' && isInterruptedPayloadMessage(entry)) {
-                    message.content = `${message.content}\n\n*${INTERRUPTED_NOTE}*`.trim();
+                    appendMessageEnrichment(message, `*${INTERRUPTED_NOTE}*`, null);
                 }
 
                 // A turn with neither text nor media has nothing to export.
@@ -3601,7 +3959,7 @@
                 const unsaved = unsavedReplies.get(entry);
                 if (unsaved) {
                     const standIn = payloadMessageToExport(unsaved, provider.assistantName, format, doc, { allowEmpty: true });
-                    standIn.content = `*${UNSAVED_REPLY_NOTE}*`;
+                    standIn.content = format === 'pandoc' ? pandocWriter().fromMarkdown(`*${UNSAVED_REPLY_NOTE}*`) : `*${UNSAVED_REPLY_NOTE}*`;
                     standIn.index = messages.length;
                     messages.push(standIn);
                 }
@@ -3654,6 +4012,7 @@
                     (options.conversationMaxDuration ?? options.metadataMaxDuration ?? CONVERSATION_MAX_DURATION)),
                 chatGptAuth: options.chatGptAuth || createChatGptAuth(options)
             };
+            if (format === 'pandoc') imageAuthStates.set(conversation, enrichmentOptions.chatGptAuth);
             // The payload-first path may already have fetched (or failed to fetch)
             // this. Asking twice costs a second request and a second round of
             // console noise for the same answer.
@@ -3735,7 +4094,7 @@
                     const at = conversation.messages.indexOf(messageOfEntry.get(prompt));
                     if (at < 0 || conversation.messages[at + 1]?.senderType === 'assistant') return;
                     const standIn = payloadMessageToExport(reply, conversation.providerLabel, format, doc, { allowEmpty: true });
-                    standIn.content = format === 'markdown' ? `*${UNSAVED_REPLY_NOTE}*` : `<p><em>${sanitizeHtml(UNSAVED_REPLY_NOTE)}</em></p>`;
+                    standIn.content = format === 'pandoc' ? pandocWriter().fromMarkdown(`*${UNSAVED_REPLY_NOTE}*`) : format === 'markdown' ? `*${UNSAVED_REPLY_NOTE}*` : `<p><em>${sanitizeHtml(UNSAVED_REPLY_NOTE)}</em></p>`;
                     conversation.messages.splice(at + 1, 0, standIn);
                 });
                 conversation.messages.forEach((message, index) => { message.index = index; });
@@ -3768,7 +4127,16 @@
 
                     if (descriptor.kind === 'image') {
                         if (shownOnPage > 0) {
+                            if (format === 'pandoc') {
+                                const sources = pandocWriter().imageSources(message.content);
+                                imageBudget.archive.associate(sources[sources.length - shownOnPage], descriptor);
+                            }
                             shownOnPage--;
+                            continue;
+                        }
+                        if (format === 'pandoc') {
+                            const token = imageBudget.archive.register({ ...descriptor, name });
+                            message.content.push(...pandocWriter().imageBlocks(name, token));
                             continue;
                         }
                         let embedded = null;
@@ -3779,11 +4147,11 @@
                             imageBudget.remaining -= embedded.size;
                             const markdown = `![${escapeMarkdownLinkText(name)}](${embedded.dataUrl})`;
                             const html = `<figure class="embedded-image"><img class="exported-media" src="${sanitizeHtml(embedded.dataUrl)}" alt="${sanitizeHtml(name)}"><figcaption>${sanitizeHtml(name)}</figcaption></figure>`;
-                            appendMessageEnrichment(message, format === 'markdown' ? markdown : null, html, name);
+                            appendMessageEnrichment(message, format === 'markdown' || format === 'pandoc' ? markdown : null, html, name);
                         } else {
                             const label = `[Image: ${name}]`;
                             const html = `<span class="media-placeholder">${sanitizeHtml(label)}</span>`;
-                            appendMessageEnrichment(message, format === 'markdown' ? label : null, html, name);
+                            appendMessageEnrichment(message, format === 'markdown' || format === 'pandoc' ? label : null, html, name);
                         }
                         continue;
                     }
@@ -3792,17 +4160,17 @@
                         const href = `sandbox:${descriptor.sandboxPath}`;
                         const markdown = `[File: ${escapeMarkdownLinkText(name)}](${escapeMarkdownUrl(href)})`;
                         const html = `<a class="card-placeholder" href="${sanitizeHtml(href)}">${sanitizeHtml(`[File: ${name}]`)}</a>`;
-                        appendMessageEnrichment(message, format === 'markdown' ? markdown : null, html, descriptor.sandboxPath);
+                        appendMessageEnrichment(message, format === 'markdown' || format === 'pandoc' ? markdown : null, html, descriptor.sandboxPath);
                         continue;
                     }
 
                     const label = `[File: ${name}]`;
                     const html = `<span class="card-placeholder">${sanitizeHtml(label)}</span>`;
-                    appendMessageEnrichment(message, format === 'markdown' ? label : null, html, name);
+                    appendMessageEnrichment(message, format === 'markdown' || format === 'pandoc' ? label : null, html, name);
                 }
 
                 if (message.senderType === 'assistant' && isInterruptedPayloadMessage(entry)) {
-                    appendMessageEnrichment(message, format === 'markdown' ? `*${INTERRUPTED_NOTE}*` : null,
+                    appendMessageEnrichment(message, format === 'markdown' || format === 'pandoc' ? `*${INTERRUPTED_NOTE}*` : null,
                         `<p><em>${sanitizeHtml(INTERRUPTED_NOTE)}</em></p>`, INTERRUPTED_NOTE);
                 }
 
@@ -3983,7 +4351,7 @@
             if (options.sourceFromPayload === false) return false;
             if (options.chatGptMetadata === false) return false;
             if (provider.id !== 'chatgpt') return false;
-            if (format !== 'markdown') return false;
+            if (format !== 'markdown' && format !== 'pandoc') return false;
             // A shared link or temporary chat has no stored conversation to read.
             return Boolean(chatGptConversationId(doc));
         }
@@ -3993,6 +4361,7 @@
             const doc = resolveDocument(options.document);
             const provider = providerFor(options.provider, doc);
             const format = options.format || 'markdown';
+            if (format === 'pandoc') options.imageBudget.archive = createImageArchive(doc, options);
 
             if (canUsePayloadSource(doc, provider, format, options)) {
                 const emit = event => emitSafely(options, event);
@@ -4017,8 +4386,9 @@
                         emit({ phase: 'rendering', messages: 0, lines: 0, percent: 40 });
                         const conversation = await renderConversationFromPayload(payload, doc, provider, payloadOptions);
                         if (conversation) {
+                            if (format === 'pandoc') await preparePandocImages(conversation, doc, options);
                             const lines = conversation.messages.reduce(
-                                (total, message) => total + String(message.content).split('\n').length, 0);
+                                (total, message) => total + contentText(message.content).split('\n').length, 0);
                             const last = conversation.messages[conversation.messages.length - 1];
                             emit({
                                 phase: 'done',
@@ -4028,10 +4398,11 @@
                                 complete: conversation.complete,
                                 expectedMessages: conversation.expectedMessages || 0,
                                 unreachedMessages: conversation.unreachedMessages || 0,
+                                failedImages: conversation.failedImages || 0,
                                 unresolvedReports: conversation.unresolvedReports || 0,
                                 recoveredMessages: 0,
                                 lastSender: last ? last.sender : '',
-                                lastPreview: last ? normalizeWhitespace(last.content).slice(0, 90) : ''
+                                lastPreview: last ? normalizeWhitespace(contentText(last.content)).slice(0, 90) : ''
                             });
                             console.log(`[Chat Exporter] Read ${conversation.messages.length} messages from ChatGPT's own record — no scrolling needed.`);
                             return conversation;
@@ -4145,7 +4516,7 @@
                     messages: state.messages.length,
                     lines: state.lines || 0,
                     lastSender: last ? last.sender : '',
-                    lastPreview: last ? normalizeWhitespace(String(last.content).replace(/<[^>]+>/g, ' ')).slice(0, 90) : ''
+                    lastPreview: last ? normalizeWhitespace(contentText(last.content).replace(/<[^>]+>/g, ' ')).slice(0, 90) : ''
                 };
             };
 
@@ -4370,9 +4741,11 @@
             // can tell us that, and it is the difference between a heuristic and
             // proof — proof that also stands in for a sweep that ran out of time.
             const unreached = conversation.unreachedMessages || 0;
+            conversation.unresolvedRenderedContent = conversation.messages.filter(message => message.unresolvedRenderedContent).length;
             const verified = conversation.metadataStatus === 'enriched' && unreached === 0;
             conversation.complete = missed === 0 && unreached === 0 && !conversation.unresolvedReports &&
-                !conversation.invalidPayload && !conversation.unfinishedMessages && settled && (sweptInTime || verified);
+                !conversation.unresolvedRenderedContent && !conversation.invalidPayload && !conversation.unfinishedMessages && settled && (sweptInTime || verified);
+            if (format === 'pandoc') await preparePandocImages(conversation, doc, options);
             if (unreached > 0) {
                 console.warn(`[Chat Exporter] ${unreached} of ${conversation.expectedMessages} messages in this conversation were never reached by the scroll sweep. Raise maxDuration and keep the tab in the foreground.`);
             }
@@ -4385,6 +4758,7 @@
                 complete: conversation.complete,
                 expectedMessages: conversation.expectedMessages || 0,
                 unreachedMessages: conversation.unreachedMessages || 0,
+                failedImages: conversation.failedImages || 0,
                 unresolvedReports: conversation.unresolvedReports || 0,
                 recoveredMessages: conversation.recoveredMessages || 0
             });
@@ -4599,6 +4973,8 @@
 
         function incompleteNotice(conversation) {
             return 'Chat Exporter: this export may be incomplete.' +
+                (conversation.failedImages ? ` ${conversation.failedImages} image(s) could not be saved; see manifest.json.` : '') +
+                (conversation.unresolvedRenderedContent ? ` ${conversation.unresolvedRenderedContent} interactive message(s) could not be captured from the page.` : '') +
                 (conversation.unresolvedReports ? ` ${conversation.unresolvedReports} Deep Research report(s) could not be recovered.` : '') +
                 (conversation.invalidPayload ? ' The stored conversation branch could not be validated; only the page was captured.' : '') +
                 (conversation.unfinishedMessages ? ' A response was unfinished in the stored conversation.' : '') +
@@ -4766,7 +5142,10 @@
     </html>`;
         }
 
-        function render(conversation, format) {
+        function render(conversation, format, options = {}) {
+            if (format === 'pandoc') return JSON.stringify(pandocWriter().document(conversation, {
+                ...options, incompleteNotice: incompleteNotice(conversation)
+            }), null, 2) + '\n';
             if (format === 'markdown') return renderMarkdown(conversation);
             if (format === 'pdf') return renderHtmlDocument(conversation, { format: 'pdf' });
             if (format === 'html') return renderHtmlDocument(conversation, { format: 'html' });
@@ -4786,6 +5165,8 @@
                 return safeTitle ? `${safeTitle} (${conversation.date}).md` : `${conversation.providerLabel}_Conversation_${conversation.date}.md`;
             }
 
+            if (format === 'pandoc') return `${safeTitle || conversation.providerLabel + '_Conversation'} (${conversation.date}).json`;
+
             if (format === 'pdf') {
                 return safeTitle ? `${safeTitle} (${conversation.date}) - PrintToPDF.html` : `${conversation.providerLabel}_Conversation_${conversation.date}_PrintToPDF.html`;
             }
@@ -4794,6 +5175,7 @@
         }
 
         function mimeFor(format) {
+            if (format === 'pandoc') return 'application/json';
             return format === 'markdown' ? 'text/markdown' : 'text/html';
         }
 
@@ -5032,11 +5414,30 @@
                 return { conversation, content: '' };
             }
 
-            let content = render(conversation, format);
+            let archive = null;
+            if (format === 'pandoc') {
+                archive = imageArchives.get(conversation) || createImageArchive(doc, options);
+                imageArchives.set(conversation, archive);
+                archive.prepareInline(conversation.messages);
+                setImageCompleteness(conversation, archive);
+            }
+            let content = render(conversation, format, options);
             let filename = options.filename || filenameFor(conversation, format);
             let downloadContent = content;
             let mimeType = mimeFor(format);
             let files = [];
+            let manifest;
+            if (format === 'pandoc') {
+                const requested = String(filename).split(/[\\/]/).pop().slice(0, 160).replace(/[<>:"|?*\u0000-\u001f\u007f]/g, '').replace(/[. ]+$/, '') || 'Conversation.json';
+                const basename = requested.replace(/\.(?:json|zip)$/i, '') + '.json';
+                const jsonName = /^manifest\.json$/i.test(basename) ? 'conversation.json' : basename;
+                filename = jsonName.replace(/\.json$/i, '.zip');
+                manifest = archive.manifest(conversation, jsonName);
+                files = [{ path: jsonName, data: content }, ...archive.files,
+                    { path: 'manifest.json', data: JSON.stringify(manifest, null, 2) + '\n' }];
+                downloadContent = createZip(files, doc);
+                mimeType = 'application/zip';
+            }
             if (format === 'markdown' && options.bundleImages !== false) {
                 const bundle = bundleMarkdownImages(content, doc);
                 if (bundle.images.length) {
@@ -5070,13 +5471,16 @@
                     (conversation.missedMessages ? `, ${conversation.missedMessages} turn(s) never finished rendering` : '') +
                     (conversation.unreachedMessages ? `, ${conversation.unreachedMessages} never reached by the scroll sweep` : '') +
                     (conversation.unresolvedReports ? `, ${conversation.unresolvedReports} Deep Research report(s) unavailable` : '') +
+                    (conversation.failedImages ? `, ${conversation.failedImages} image(s) unavailable; see manifest.json` : '') +
                     (conversation.recoveredMessages ? `, ${conversation.recoveredMessages} recovered from ChatGPT's record` : '') +
-                    '.\n\nKeep the ChatGPT tab in the foreground while exporting, then try again' +
-                    (conversation.unreachedMessages ? ' with a larger maxDuration' : '') + '.';
+                    (conversation.failedImages && conversation.messagesComplete
+                        ? '.\n\nThe conversation has been saved. See manifest.json for image download details.'
+                        : '.\n\nKeep the ChatGPT tab in the foreground while exporting, then try again' +
+                            (conversation.unreachedMessages ? ' with a larger maxDuration' : '') + '.');
                 if (typeof win?.alert === 'function') win.alert(message);
             }
 
-            return { conversation, content, filename, files };
+            return { conversation, content, filename, files, ...(manifest ? { manifest } : {}) };
         }
 
         function exportConversation(options = {}) {
@@ -5113,6 +5517,7 @@
             exportConversation,
             exportConversationFull,
             serializers: {
+                pandoc: (conversation, options) => pandocWriter().document(conversation, options),
                 markdown: renderMarkdown,
                 html: conversation => renderHtmlDocument(conversation, { format: 'html' }),
                 pdf: conversation => renderHtmlDocument(conversation, { format: 'pdf' })
@@ -5338,6 +5743,7 @@
                         parts.status.textContent = event.unreachedMessages
                             ? `Incomplete — ${formatCount(event.unreachedMessages)} message(s) never loaded`
                             : event.unresolvedReports ? `Incomplete — ${formatCount(event.unresolvedReports)} research report(s) unavailable`
+                            : event.failedImages ? `Finished — ${formatCount(event.failedImages)} image(s) unavailable; see manifest.json`
                             : 'Finished, but this export may be incomplete';
                         parts.bar.style.background = '#f59e0b';
                     } else {

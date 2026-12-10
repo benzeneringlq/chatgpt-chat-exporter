@@ -58,6 +58,13 @@ No install, no server, no account: everything runs locally in your browser.
    - Click the header **Share** button and choose **Share…**, **Copy link**, **Export to Markdown**, or **Export to PDF**.
    - If your account has no Share control at all (sharing disabled by an enterprise policy, for example), a floating **Export** button appears in the bottom-right corner with the same options.
 
+   **Export to Pandoc JSON** is also available in both userscripts. It exports
+   a structured document for `pandoc --from=json --pdf-engine=typst`, with each
+   message as a top-level section and body headings shifted down one level.
+   A single ZIP contains the JSON, available images, and `manifest.json` with
+   separate message/image completeness and individual image failures. See the
+   [Pandoc and Typst guide](docs/EXPORTER_GUIDE.md#pandoc-json-ast--typst--pdf).
+
 ### Method 2: Browser Console
 
 1. Open a conversation in ChatGPT
@@ -66,6 +73,7 @@ No install, no server, no account: everything runs locally in your browser.
    - **Markdown (.md, or .zip with images):** [exporter-markdown.js](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-markdown.js)
    - **HTML (.html):** [exporter-html.js](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-html.js)
    - **PDF (print-ready HTML):** [exporter-pdf.js](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-pdf.js)
+   - **Pandoc JSON AST (ZIP with JSON, image files, and manifest):** [exporter-pandoc.js](exporter-pandoc.js)
    - To omit ChatGPT's per-answer reasoning/progress blocks, change `const INCLUDE_REASONING = true` to `false` before pasting.
 4. The file downloads automatically, named after your conversation title
 
@@ -101,7 +109,14 @@ Chromium, Firefox, and WebKit CI exercise every shipped console bundle, both use
 
 ---
 
-## 🔧 What's New in v1.2.5
+## 🔧 What's New in v1.3.0
+
+- 📄 **Pandoc JSON AST export, with the images in one ZIP.** Both userscripts gain **Export to Pandoc JSON**, and `exporter-pandoc.js` does the same from the console. Each message becomes a section, body headings shift one level, and the archive carries the AST, every saved image as original bytes, and a `manifest.json` that reports message and image completeness separately. Convert with `pandoc --from=json --pdf-engine=typst` — see the [Pandoc & Typst recipes](docs/PANDOC_RECIPES.md).
+- 🧩 **Interface replies in that AST read as text.** Choices become a list, a button keeps its label, citations become links, and no `{@body …}`, handler or layout attribute reaches the document.
+
+([release notes](temporal/release-notes-v1.3.0.md))
+
+### v1.2.5
 
 - 🧩 **GPT-6 interface replies export as text, not source code.** A reply shown as choices, buttons or link cards no longer writes `<radio-group>`, `{@body …}` or click handlers into the `.md` file. The export uses the Markdown version ChatGPT stores for the reply, or converts the interface itself: options become a list, links and citations become links, and code and maths are kept. Ordinary replies are unchanged ([#47](https://github.com/rashidazarang/chatgpt-chat-exporter/issues/47)).
 
@@ -405,6 +420,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/EXPORTER_GUIDE.md](docs/EXPORTE
 - **Long conversation exports only a fragment, or turns come out in the wrong order** — update to v1.2.0 or later. ChatGPT Markdown first downloads the stored conversation, allowing up to 60 seconds per request; watch the progress card. If it falls back to scrolling, keep the tab visible. Advanced callers can set `conversationFetchTimeout` and `conversationMaxDuration` on `ChatExporterEngine.exportConversationFull(...)`; optional enrichment uses `metadataFetchTimeout` / `metadataMaxDuration`. An incomplete file carries a warning inside the export.
 - **`GET https://chatgpt.com/backend-api/conversation/… 404 (Not Found)` in the console** — fixed in **v0.9.3**; update your copy of the exporter. ChatGPT reports a request that lacks the app's bearer token as a 404 rather than a 401, and versions before v0.9.3 only retried with the token after a 401, so the retry never ran. The export itself was never affected — only the optional per-turn metadata (timestamps, attachment names, reasoning recaps) was lost. If v0.9.3 still can't read it, the console now says why: signed out, refused, or a conversation with no stored copy (a temporary chat, a shared link, or a deleted conversation).
 - **An image is shown as a link or placeholder instead of embedded data** — the exporter embeds safe raster images up to 20 MB each (50 MB total). If ChatGPT's authenticated file endpoint or the browser canvas cannot provide the bytes, the export keeps the HTTPS source or an explicit image placeholder rather than dropping the turn.
+- **Interactive cards or choices appear as component source (`<box>`, `<row>`, `DIL.useState`)** — these answers require the rendered page rather than the stored Markdown. The exporter automatically reads the page for such conversations, preserving visible text, links, formatting, and labelled choices as a static snapshot. Keep the tab visible while it scrolls. A component it cannot capture is replaced with an explicit note and the export is marked incomplete; interactive actions do not run in exported files.
 - **Export actions don't appear** — confirm the userscript is enabled for `chatgpt.com`, reload the page, and open a conversation's **•••** or header **Share** menu. On accounts with no Share control (v0.8.1+), look for the floating **Export** button in the bottom-right corner instead; you can also force it on from the console with `ChatExporter.showLauncher()`, or export directly with `ChatExporter.markdown()` / `ChatExporter.pdf()`.
 - **Downloads blocked in the console** — some browsers require you to allow downloads/popups triggered from DevTools; the userscript method avoids this.
 
@@ -412,7 +428,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/EXPORTER_GUIDE.md](docs/EXPORTE
 
 ## 🚀 Version History
 
-- **v1.2.5** (Current) - GPT-6 interface replies (choices, buttons, link cards) export as readable Markdown instead of component source
+- **v1.3.0** (Current) - Pandoc JSON AST export: one ZIP with the AST, the original image files and a completeness manifest, for `pandoc --from=json --pdf-engine=typst`
+- **v1.2.5** - GPT-6 interface replies (choices, buttons, link cards) export as readable Markdown instead of component source
 - **v1.2.4** - Markdown with images downloads as a ZIP with an `images/` folder
 - **v1.2.3** - Signed-in ChatGPT in HTML and PDF: its page layout, reverse scrolling and lazily loaded history; original image files; tool file reads no longer exported as replies
 - **v1.2.2** - Interrupted replies shown instead of flagging the export incomplete; closed code fences; local dates

@@ -204,6 +204,7 @@
                     parts.status.textContent = event.unreachedMessages
                         ? `Incomplete — ${formatCount(event.unreachedMessages)} message(s) never loaded`
                         : event.unresolvedReports ? `Incomplete — ${formatCount(event.unresolvedReports)} research report(s) unavailable`
+                        : event.failedImages ? `Finished — ${formatCount(event.failedImages)} image(s) unavailable; see manifest.json`
                         : 'Finished, but this export may be incomplete';
                     parts.bar.style.background = '#f59e0b';
                 } else {

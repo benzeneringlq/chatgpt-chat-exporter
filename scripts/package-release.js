@@ -5,10 +5,10 @@ const { version } = require('../package.json');
 const root = path.resolve(__dirname, '..');
 const destination = path.join(root, 'dist', `chatgpt-chat-exporter-v${version}`);
 const files = [
-    'exporter-markdown.js', 'exporter-html.js', 'exporter-pdf.js',
+    'exporter-markdown.js', 'exporter-html.js', 'exporter-pdf.js', 'exporter-pandoc.js',
     'gemini-exporter-markdown.js', 'selector-doctor.js',
-    'chatgpt-markdown-exporter.user.js', 'chatgpt-pdf-exporter.user.js',
-    'README.md', 'LICENSE', 'SECURITY.md', 'CONTRIBUTING.md', 'CLAUDE.md',
+    'chatgpt-markdown-exporter.user.js', 'chatgpt-pdf-exporter.user.js', 'chatgpt-pandoc-exporter.user.js',
+    'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'SECURITY.md', 'CONTRIBUTING.md', 'CLAUDE.md',
     'docs/EXPORTER_GUIDE.md', 'docs/RELEASE_AUDIT.md', 'docs/COMPATIBILITY.md',
     'public/bookmarklets/index.html', `temporal/release-notes-v${version}.md`,
     ...fs.readdirSync(path.join(root, 'public/bookmarklets')).filter(name => name.endsWith('.txt')).map(name => `public/bookmarklets/${name}`)

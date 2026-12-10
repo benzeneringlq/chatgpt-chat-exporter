@@ -27,7 +27,13 @@ async function mount(page, { provider = 'chatgpt', script = 'src/extraction-engi
     const body = html
         ? html.replace('</body>', `${extra}<script src="/__bundle.js"></script></body>`)
         : fixture(provider, extra, turns);
-    const bundle = await fs.readFile(path.join(root, script), 'utf8');
+    let bundle = await fs.readFile(path.join(root, script), 'utf8');
+    if (script === 'src/extraction-engine.js') {
+        bundle = 'globalThis.ChatExporterMarkdownIt = (() => { const module = {exports: {}}; const exports = module.exports;\n' +
+            (await fs.readFile(path.join(root, 'node_modules/markdown-it/dist/markdown-it.min.js'), 'utf8')) + '\nreturn module.exports; })();\n' +
+            (await fs.readFile(path.join(root, 'src/image-archive.js'), 'utf8')) + '\n' +
+            (await fs.readFile(path.join(root, 'src/pandoc-writer.js'), 'utf8')) + '\n' + bundle;
+    }
     await page.route('**/*', async route => {
         const url = new URL(route.request().url());
         if (url.pathname === '/__bundle.js') return route.fulfill({ contentType: 'application/javascript', body: bundle });
@@ -144,7 +150,7 @@ for (const script of ['chatgpt-markdown-exporter.user.js', 'chatgpt-pdf-exporter
             }
             await expect(page.locator('#chat-exporter-launcher svg')).toBeVisible();
             await page.locator('#chat-exporter-launcher').click();
-            await expect(page.locator('#chat-exporter-share-menu svg')).toHaveCount(3);
+            await expect(page.locator('#chat-exporter-share-menu svg')).toHaveCount(4);
             const downloading = page.waitForEvent('download');
             await page.getByRole('menuitem', { name: label, exact: true }).click();
             expect(await downloadedText(await downloading)).toContain('Synthetic prompt');
@@ -161,6 +167,179 @@ function conversation(count) {
             content: { content_type: 'text', parts: [`Synthetic turn ${i}`] }, metadata: {}, create_time: 1789800000 + i }
     };
     return { current_node: `n${count - 1}`, mapping };
+}
+
+for (const script of ['src/extraction-engine.js', 'exporter-pandoc.js', 'chatgpt-markdown-exporter.user.js', 'chatgpt-pandoc-exporter.user.js']) {
+    test(`${script}: Pandoc AST downloads under strict CSP with message sections and local images`, async ({ page }) => {
+        await page.addInitScript(() => { window.markdownit = 'provider-owned-parser'; });
+        const turns = `<div data-message-author-role="user"><p>Question</p></div>
+          <div data-message-author-role="assistant"><h1>Answer</h1><p>Body <strong>bold</strong></p>
+            <pre><code class="language-js"># code remains code</code></pre><img alt="Figure" src="${png}"></div>`;
+        const downloading = page.waitForEvent('download');
+        const errors = await mount(page, { script, turns, strict: true });
+        if (script.endsWith('.user.js')) {
+            await page.locator('#chat-exporter-launcher').click();
+            await page.getByRole('menuitem', { name: 'Export to Pandoc JSON', exact: true }).click();
+        } else if (script === 'src/extraction-engine.js') {
+            await page.evaluate(() => window.ChatExporterEngine.exportConversationFull({ format: 'pandoc', scroll: false, awaitStreaming: false, chatGptMetadata: false }));
+        }
+        const download = await downloading;
+        expect(await download.failure()).toBeNull();
+        const files = readZip(await fs.readFile(await download.path()));
+        const json = [...files].find(([name]) => name.endsWith('.json'));
+        expect(json).toBeTruthy();
+        const ast = JSON.parse(json[1]);
+        const manifest = JSON.parse(files.get('manifest.json'));
+        expect(manifest.messages.complete).toBe(true);
+        expect(manifest.images.complete).toBe(true);
+        expect(manifest.images.savedCount).toBe(1);
+        expect(manifest.images.items[0].size).toBe(Buffer.from(png.split(',')[1], 'base64').length);
+        const found = [];
+        const walk = value => {
+            if (Array.isArray(value)) value.forEach(walk);
+            else if (value && typeof value === 'object') { if (value.t) found.push(value); Object.values(value).forEach(walk); }
+        };
+        walk(ast.blocks);
+        expect(found.filter(item => item.t === 'Header').map(item => item.c[0])).toEqual([1, 1, 2]);
+        expect(found.find(item => item.t === 'CodeBlock').c[1]).toBe('# code remains code');
+        expect(found.find(item => item.t === 'Image').c[2][0]).toBe('images/image-001.png');
+        expect(files.get('images/image-001.png')).toEqual(Buffer.from(png.split(',')[1], 'base64'));
+        expect(errors).toEqual([]);
+        expect(await page.evaluate(() => window.markdownit)).toBe('provider-owned-parser');
+    });
+}
+
+test('Pandoc rasterizes data, Blob and downloaded SVG images without executing SVG scripts', async ({ page }) => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><script>window.svgExecuted=true</script><rect width="32" height="16" fill="red"/><image href="https://external.test/should-not-load" width="1" height="1"/></svg>`;
+    const errors = await mount(page, { strict: true, turns: `<div data-message-author-role="assistant">
+      <img alt="URL encoded SVG" src="data:image/svg+xml,${encodeURIComponent(svg)}">
+      <img alt="Base64 SVG" src="data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}">
+      <img alt="Remote SVG" src="https://cdn.test/figure.svg">
+      <span data-testid="source-pill"><img src="https://cdn.test/favicon.ico">Reference</span>
+      </div>` });
+    await page.route('https://cdn.test/figure.svg', route => route.fulfill({ contentType: 'image/svg+xml', body: svg, headers: { 'access-control-allow-origin': '*' } }));
+    let externalRequests = 0;
+    await page.route('https://external.test/**', route => { externalRequests++; return route.abort(); });
+    const result = await page.evaluate(async svg => {
+        const img = document.createElement('img');
+        const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+        img.src = url;
+        document.querySelector('[data-message-author-role]').append(img);
+        try {
+            const output = await window.ChatExporterEngine.exportConversationFull({ format: 'pandoc', scroll: false, awaitStreaming: false, chatGptMetadata: false, download: false, notify: false });
+            const pixels = [];
+            for (const file of output.files.filter(file => file.path.startsWith('images/'))) {
+                const bitmap = await createImageBitmap(new Blob([file.data], { type: 'image/png' }));
+                const canvas = document.createElement('canvas');
+                canvas.width = bitmap.width; canvas.height = bitmap.height;
+                const context = canvas.getContext('2d');
+                context.drawImage(bitmap, 0, 0);
+                pixels.push({ width: bitmap.width, height: bitmap.height, pixel: [...context.getImageData(8, 8, 1, 1).data] });
+                bitmap.close();
+            }
+            return { manifest: output.manifest, pixels, executed: Boolean(window.svgExecuted) };
+        } finally { URL.revokeObjectURL(url); }
+    }, svg);
+    expect(result.manifest.images.savedCount).toBe(4);
+    expect(result.manifest.images.failedCount).toBe(0);
+    expect(result.manifest.images.items.every(item => item.mimeType === 'image/png')).toBe(true);
+    expect(result.pixels).toEqual(Array.from({ length: 4 }, () => ({ width: 32, height: 16, pixel: [255, 0, 0, 255] })));
+    expect(result.executed).toBe(false);
+    expect(externalRequests).toBe(0);
+    expect(errors).toEqual([]);
+});
+
+test('Pandoc rasterizes SVG images from native Markdown and authenticated file downloads', async ({ page }) => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="blue"/></svg>';
+    const payload = conversation(2);
+    payload.mapping.n1.message.content = { content_type: 'multimodal_text', parts: [
+        `![SVG](data:image/svg+xml,${encodeURIComponent(svg)})`,
+        { content_type: 'image_asset_pointer', asset_pointer: 'sediment://file-svg' }
+    ] };
+    await mount(page, { payload, strict: true });
+    await page.route('**/backend-api/files/download/file-svg**', route => route.fulfill({ contentType: 'image/svg+xml', body: svg }));
+    const report = await page.evaluate(async () => {
+        const output = await window.ChatExporterEngine.exportConversationFull({ format: 'pandoc', scroll: false, awaitStreaming: false, download: false, notify: false });
+        return output.manifest;
+    });
+    expect(report.images.savedCount).toBe(2);
+    expect(report.images.failedCount).toBe(0);
+    expect(report.images.items.every(item => item.mimeType === 'image/png')).toBe(true);
+});
+
+test('Pandoc archive keeps the entire conversation and reports missing images under strict CSP', async ({ page }) => {
+    const payload = conversation(2);
+    payload.mapping.n1.message.content.parts = ['# Answer\n\nReadable body.\n\n' +
+        '![One](https://cdn.example.test/one?sig=private)\n\n![Missing](https://cdn.example.test/missing?sig=private)\n\n' +
+        '![Repeat](https://cdn.example.test/one?sig=private)\n\n```md\n![literal](https://cdn.example.test/code-only)\n```'];
+    const errors = await mount(page, { payload, strict: true });
+    const requests = [];
+    await page.route('https://cdn.example.test/**', async route => {
+        requests.push(route.request().url());
+        expect(route.request().headers().authorization).toBeUndefined();
+        if (route.request().url().includes('/missing')) return route.fulfill({ status: 404, body: '' });
+        return route.fulfill({ contentType: 'image/png', body: Buffer.from(png.split(',')[1], 'base64') });
+    });
+    const downloading = page.waitForEvent('download');
+    const result = await page.evaluate(async () => {
+        window.btoa = window.atob = () => { throw new Error('Raw image export must not convert Base64'); };
+        return window.ChatExporterEngine.exportConversationFull({ format: 'pandoc', scroll: false, awaitStreaming: false, notify: false });
+    });
+    const download = await downloading;
+    const files = readZip(await fs.readFile(await download.path()));
+    const manifest = JSON.parse(files.get('manifest.json'));
+    const ast = JSON.parse(files.get(manifest.document));
+    expect(manifest.messages.count).toBe(2);
+    expect(manifest.messages.complete).toBe(true);
+    expect(manifest.images.complete).toBe(false);
+    expect(manifest.images.referenceCount).toBe(3);
+    expect(manifest.images.savedCount).toBe(1);
+    expect(manifest.images.failedCount).toBe(1);
+    expect(manifest.images.items[1].reason.code).toBe('HTTP_ERROR');
+    expect(manifest.images.items[1].reason.status).toBe(404);
+    expect(JSON.stringify(manifest)).not.toMatch(/sig=private|cdn\.example|Authorization/);
+    expect(ast.meta['messages-complete'].c).toBe(true);
+    expect(ast.meta['images-complete'].c).toBe(false);
+    expect(ast.meta['export-complete'].c).toBe(false);
+    expect(result.conversation.messages).toHaveLength(2);
+    expect(result.content).toContain('Readable');
+    expect(result.content).toContain('Image unavailable');
+    expect(result.content).toContain('code-only');
+    expect(requests).toHaveLength(2);
+    expect(errors).toEqual([]);
+});
+
+for (const format of ['markdown', 'html', 'pdf']) {
+    test(`${format}: GenUI exports rendered choices and cards under strict CSP (#47)`, async ({ page }) => {
+        const payload = conversation(2);
+        payload.mapping.n1.message.content.parts = [
+            'Choose:\n\n{@body const [choice,setChoice] = DIL.useState("md")}\n' +
+            '<box gap={3}><radio-group value={choice}><radio>Markdown</radio></radio-group></box>'
+        ];
+        // A synthetic accessible rendering, not a claim about private DOM classes.
+        const turns = `<div data-message-author-role="user" data-message-id="m0"><p>Synthetic turn 0</p></div>
+            <div data-message-author-role="assistant" data-message-id="m1"><p>Choose:</p>
+              <button role="radio" aria-checked="true">Markdown</button>
+              <button role="radio" aria-checked="false">PDF</button>
+              <button onclick="throw new Error('must not run')">Continue</button>
+              <div><h3>Example file</h3><p>Static card content</p>
+                <p><a href="https://example.com/exporter">Exporter</a></p></div>
+            </div>`;
+        const errors = await mount(page, { payload, turns, strict: true });
+        const downloading = page.waitForEvent('download');
+        const result = await page.evaluate(format => window.ChatExporterEngine.exportConversationFull({
+            provider: 'chatgpt', format, scroll: false, awaitStreaming: false, notify: false
+        }), format);
+        const text = await downloadedText(await downloading);
+        expect(result.conversation.complete).toBe(true);
+        expect(result.conversation.source).toBe('dom');
+        expect(text).toContain('● Markdown');
+        expect(text).toContain('○ PDF');
+        expect(text).toContain('Static card content');
+        expect(text).toContain('https://example.com/exporter');
+        expect(text).not.toMatch(/DIL|GenUI|<box|radio-group|Continue|must not run/);
+        expect(errors).toEqual([]);
+    });
 }
 
 test('1,243-message payload preserves every turn, order and timestamps without scrolling', async ({ page }) => {

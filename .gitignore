@@ -45,3 +45,6 @@ test-npm-install/
 # Browser compatibility test output
 /playwright-report/
 /test-results/
+
+# Reference clone used for feature/licensing comparison, not part of this project
+GPT-Conversation-Toolkit/

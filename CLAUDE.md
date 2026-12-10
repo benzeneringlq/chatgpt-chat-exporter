@@ -10,6 +10,21 @@ ChatGPT Chat Exporter is a browser-based tool for exporting ChatGPT and Google G
 
 **Single source of truth:** `src/extraction-engine.js`. Every shipped exporter is generated from it by `scripts/build-exporters.js`:
 
+- `src/pandoc-writer.js` maps native Markdown tokens or rendered DOM directly
+  into Pandoc JSON AST. It is bundled with markdown-it only in
+  `exporter-pandoc.js` and the userscripts. Keep message bodies as block arrays
+  for `format: 'pandoc'`; enrichment/media must preserve those arrays. Document
+  title goes in metadata, messages are H1, and body headers shift once at the
+  final document stage. Never rewrite source strings to adjust headings.
+- `src/image-archive.js` owns Pandoc resource collection, a two-entry download
+  pipeline, deterministic byte-budget commits and `manifest.json`. Pandoc
+  extraction registers private image tokens; after metadata enrichment it
+  resolves original bytes and replaces AST image targets with local paths or
+  explicit failures. Keep auth state/DOM sources private and release them after
+  preparation. Message and image completeness must remain separate; no fetched
+  image may pass through Base64. Always package the document and manifest, even
+  when no image was saved. Markdown/HTML legacy embedding is separate.
+
 - `exporter-markdown.js`, `exporter-html.js`, `exporter-pdf.js` — ChatGPT console scripts
 - `gemini-exporter-markdown.js` — Gemini console script
 - `selector-doctor.js` — console health check for either provider's selector cascade
@@ -39,6 +54,18 @@ which the DOM provides natively and the payload would need a markdown parser to
 produce. Payload-first also needs **no sweep at all** — no scrolling, no
 virtualizer, no hidden-tab stall.
 
+**GenUI is an exception, and it resolves in two layers** (#47): the stored text
+can be a component program (`{@body ... DIL.useState(...)}`, `<box>`, `<row>`,
+`<Link>`, `<cite>`), not Markdown. The layer that decides is the record: its own
+Markdown fallback (`metadata.model_dil*.fallbackMarkdown`) or its source
+converted by `renderDilSource` — no page, no sweep. `needsRenderedContent`
+keeps the page as the last resort for the one shape the converter cannot read
+back, a program whose parts hold no prose at all; only then is the conversation
+routed through the DOM sweep, reusing the fetched payload. Export choices as a
+static snapshot; never evaluate the program. Missing components get an explicit
+placeholder and must not count as recovered or complete. User text, fenced code
+and indented code stay verbatim.
+
 - **Citation markers are private-use code points**: `U+E200 cite U+E202 turn1search0 U+E201`. Write the range as an **escaped** `[\uE200-\uE20F]`; with literal characters the class can collapse into one that also matches `-`, silently turning `grep-based` into `grepbased` across an entire export. `metadata.content_references[].items[]` carries the real title and URL — better than the DOM, where the same citation is a pill labelled "W3C+1"
 - **Some answers are `tool` records** (`isToolMediaMessage`, `mainPayloadMessages(entries, true)`): ChatGPT stores a generated image, and a chart from code execution (`execution_output` with `metadata.aggregate_result.messages[].image_url`), as a tool reply — usually beside a hidden copy (`is_visually_hidden_from_conversation`) and followed by an empty assistant reply. Payload-first rendering exports the visible image-bearing tool record as the assistant's answer and drops the empty reply; a real 142-message export had lost 24 answers this way. **A tool record that carries text is not an answer** (`isToolMediaMessage` requires none): `api_tool` stores a file it read back as page images plus "Make sure to include in your response to cite this file…", and v1.2.1 exported four of those as replies. The page path adds visible image records to its id matching (`pagePayloadMessages`) — the signed-in page renders each generated image in a unit listing the tool record's id (verified live 2026-09-27) — but keeps its reply selection, so a caption the page shows is never folded into the image
 - **Only records that render something are expected** (`isRenderablePayloadEntry`): the empty reply after a generated image and a reply interrupted before any text show nothing in any export, and counting them made a live HTML export "incomplete"
@@ -49,7 +76,7 @@ virtualizer, no hidden-tab stall.
 - **Say where an unfinished reply ends** (`INTERRUPTED_NOTE`, `UNSAVED_REPLY_NOTE`, `interruptedWithoutReply`): a reply that saved no text becomes a stand-in turn rather than vanishing between two prompts, and a partial one ends with a note. `closeOpenFence` closes a code fence the reply left open — each reply is its own Markdown document in ChatGPT, but the export concatenates them
 - **Dates are the reader's calendar day** (`formatDate`): `toISOString()` dated evening exports in the Americas tomorrow
 - **`payloadContentText` returns `''` for a multimodal part**: an image-only turn has its content in attachments, so callers must allow an empty body rather than dropping the message
-- **An interface reply's part is source, not Markdown** (issue #47; `payloadInterfaceMessage`, `renderDilSource`): GPT-6 can answer with choices, buttons and link cards, and ChatGPT stores the model's DIL source for them — Markdown mixed with `<box>`, `<radio-group>`, `<Link>`, `<Cite ref>` tags, `{@body …}` state and handlers. The server's Markdown fallback (`metadata.model_dil_v2.fallbackMarkdown`, per a third-party description; **unverified against a live payload**, so any `model_dil*` key is read) replaces the text parts everywhere `payloadRenderableMessage` is used. Without one, the source is converted only on evidence found outside code: a `{@body` line, a lower-case layout or control tag with an expression attribute (`gap={3}`; HTML never has one), `<icon name=…>`, or a PascalCase component with attributes (`<Cite ref=…/>`). Names are case-sensitive. `Option<Card>`, `<mat-card>`, `<col>`, Svelte `{#if}`/`{@html}`, JSDoc `{@link}` and React `<button onClick={…}>` are prose; an independent review caught the first gate rewriting all of them. Options become a list, `Cite` becomes the private-use marker so the existing resolver links it, void elements never swallow text, code and TeX braces are kept, and scans, bindings and nesting are bounded. Ordinary Markdown must come back byte-identical; a user's prompt and a Deep Research report are never converted. Verify the field name on a live interface reply before relying on it further
+- **An interface reply's part is source, not Markdown** (issue #47; `payloadInterfaceMessage`, `renderDilSource`): GPT-6 can answer with choices, buttons and link cards, and ChatGPT stores the model's DIL source for them — Markdown mixed with `<box>`, `<radio-group>`, `<Link>`, `<Cite ref>` tags, `{@body …}` state and handlers. The server's Markdown fallback (`metadata.model_dil_v2.fallbackMarkdown`, per a third-party description; **unverified against a live payload**, so any `model_dil*` key is read) replaces the text parts everywhere `payloadRenderableMessage` is used. Without one, the source is converted only on evidence found outside code: a `{@body` line, a lower-case layout or control tag with an expression attribute (`gap={3}`; HTML never has one), `<icon name=…>`, or a PascalCase component with attributes (`<Cite ref=…/>`). Names are case-sensitive. `Option<Card>`, `<mat-card>`, `<col>`, Svelte `{#if}`/`{@html}`, JSDoc `{@link}` and React `<button onClick={…}>` are prose; an independent review caught the first gate rewriting all of them. Options become a list, `Cite` becomes the private-use marker so the existing resolver links it, void elements never swallow text, code and TeX braces are kept, and scans, bindings and nesting are bounded. Ordinary Markdown must come back byte-identical; a user's prompt and a Deep Research report are never converted. **Indented code is code too** — CommonMark starts it after a blank line, and reading it as interface source rewrote `<box>` examples and flattened their indentation; indentation *inside* an element is layout and stays convertible. **The converter reads the record, so the page is a last resort** (`needsRenderedContent`): only a program whose parts hold no prose at all (`<box gap={3}><AsyncImage src={chart}/></box>`) leaves nothing to export, and only that conversation is swept for its rendered DOM; without a page the turn keeps its position with an explicit incomplete note. Verify the field name on a live interface reply before relying on it further
 
 ### Engine design
 

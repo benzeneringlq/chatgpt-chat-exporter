@@ -329,7 +329,8 @@ function installUserscriptUi(options = {}) {
     const stubActions = options.engine ? {} : {
         copyLink: async () => calls.push('copy'),
         exportMarkdown: () => calls.push('markdown'),
-        exportPdf: () => calls.push('pdf')
+        exportPdf: () => calls.push('pdf'),
+        exportPandoc: () => calls.push('pandoc')
     };
     userscriptUi.install({
         document: window.document,
@@ -347,13 +348,14 @@ test('userscript integrates Markdown and PDF actions into ChatGPT conversation m
     const menu = window.document.querySelector('#conversation-menu');
     const labels = Array.from(menu.querySelectorAll('[role="menuitem"]')).map(item => item.textContent.trim());
 
-    assert.deepEqual(labels, ['Share', 'Export to Markdown', 'Export to PDF', 'Rename']);
+    assert.deepEqual(labels, ['Share', 'Export to Markdown', 'Export to PDF', 'Export to Pandoc JSON', 'Rename']);
     assert.equal(window.document.querySelector('#chatgpt-export-markdown-btn'), null);
     assert.equal(window.document.querySelector('#chatgpt-export-pdf-btn'), null);
 
     menu.querySelector('[data-chat-exporter-item="markdown"]').click();
     menu.querySelector('[data-chat-exporter-item="pdf"]').click();
-    assert.deepEqual(calls, ['markdown', 'pdf']);
+    menu.querySelector('[data-chat-exporter-item="pandoc"]').click();
+    assert.deepEqual(calls, ['markdown', 'pdf', 'pandoc']);
 });
 
 test('userscript injects into a previously mounted menu when ChatGPT reveals it', async () => {
@@ -372,7 +374,7 @@ test('userscript injects into a previously mounted menu when ChatGPT reveals it'
     await new Promise(resolve => window.setTimeout(resolve, 0));
 
     const exportItems = Array.from(menu.querySelectorAll('[data-chat-exporter-item]'));
-    assert.deepEqual(exportItems.map(item => item.textContent), ['Export to Markdown', 'Export to PDF']);
+    assert.deepEqual(exportItems.map(item => item.textContent), ['Export to Markdown', 'Export to PDF', 'Export to Pandoc JSON']);
     assert.ok(exportItems.every(item => !item.id && !item.hasAttribute('aria-controls') && !item.hasAttribute('aria-haspopup')));
     assert.equal(window.document.querySelectorAll('#native-share').length, 1);
 });
@@ -384,7 +386,7 @@ test('userscript turns the header Share into a menu with native share, copy, Mar
     const menu = window.document.querySelector('#chat-exporter-share-menu');
     assert.ok(menu);
     const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
-    assert.deepEqual(items.map(item => item.textContent), ['Share…', 'Copy link', 'Export to Markdown', 'Export to PDF']);
+    assert.deepEqual(items.map(item => item.textContent), ['Share…', 'Copy link', 'Export to Markdown', 'Export to PDF', 'Export to Pandoc JSON']);
 
     items[1].click();
     await Promise.resolve();
@@ -486,7 +488,7 @@ test('export items reach a conversation menu whose Share row is hidden on deskto
 
     const menu = window.document.querySelector('#conversation-menu');
     const labels = Array.from(menu.querySelectorAll('[role="menuitem"]')).map(item => item.textContent.trim());
-    assert.deepEqual(labels, ['Share', 'Export to Markdown', 'Export to PDF', 'View files in chat', 'Archive', 'Delete']);
+    assert.deepEqual(labels, ['Share', 'Export to Markdown', 'Export to PDF', 'Export to Pandoc JSON', 'View files in chat', 'Archive', 'Delete']);
 
     const clones = Array.from(menu.querySelectorAll('[data-chat-exporter-item]'));
     assert.ok(clones.every(clone => !clone.className.includes('sm:hidden')),
@@ -559,7 +561,7 @@ test('userscript mounts a floating launcher when the account exposes no share co
     const menu = window.document.querySelector('#chat-exporter-share-menu');
     assert.ok(menu, 'the launcher opens the export menu');
     const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
-    assert.deepEqual(items.map(item => item.textContent), ['Copy link', 'Export to Markdown', 'Export to PDF'],
+    assert.deepEqual(items.map(item => item.textContent), ['Copy link', 'Export to Markdown', 'Export to PDF', 'Export to Pandoc JSON'],
         'Share… is omitted when there is no native share dialog to hand off to');
 
     items[1].click();
@@ -605,7 +607,7 @@ test('userscript builds menu icons without innerHTML so strict CSP pages keep wo
     assert.ok(launcher.querySelector('svg'), 'the launcher renders an SVG icon');
     launcher.click();
     const icons = window.document.querySelectorAll('#chat-exporter-share-menu [role="menuitem"] svg');
-    assert.equal(icons.length, 3);
+    assert.equal(icons.length, 4);
     assert.ok(Array.from(icons).every(icon => icon.namespaceURI === 'http://www.w3.org/2000/svg'));
 });
 
@@ -622,7 +624,7 @@ test('cloned conversation-menu items are relabelled and drop ChatGPT test ids', 
 </html>` });
 
     const clones = Array.from(window.document.querySelectorAll('[data-chat-exporter-item]'));
-    assert.deepEqual(clones.map(item => item.textContent), ['Export to Markdown', 'Export to PDF']);
+    assert.deepEqual(clones.map(item => item.textContent), ['Export to Markdown', 'Export to PDF', 'Export to Pandoc JSON']);
     assert.equal(window.document.querySelectorAll('[data-testid="share-chat-menu-item"]').length, 1);
     assert.equal(window.document.querySelectorAll('[data-testid="share-label"]').length, 1);
 });

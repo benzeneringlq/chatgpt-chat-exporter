@@ -5,6 +5,18 @@ const repoRoot = path.resolve(__dirname, '..');
 const engineSource = fs.readFileSync(path.join(repoRoot, 'src', 'extraction-engine.js'), 'utf8').trim();
 const userscriptUiSource = fs.readFileSync(path.join(repoRoot, 'src', 'userscript-ui.js'), 'utf8').trim();
 const progressOverlaySource = fs.readFileSync(path.join(repoRoot, 'src', 'progress-overlay.js'), 'utf8').trim();
+const pandocWriterSource = fs.readFileSync(path.join(repoRoot, 'src', 'pandoc-writer.js'), 'utf8').trim();
+const imageArchiveSource = fs.readFileSync(path.join(repoRoot, 'src', 'image-archive.js'), 'utf8').trim();
+const markdownParserSource = fs.readFileSync(path.join(repoRoot, 'node_modules', 'markdown-it', 'dist', 'markdown-it.min.js'), 'utf8').trim();
+const parserNotices = fs.readFileSync(path.join(repoRoot, 'THIRD_PARTY_NOTICES.md'), 'utf8').replaceAll('*/', '* /');
+// Give the parser a private CommonJS scope so its UMD build cannot replace a
+// markdownit instance already owned by the provider page.
+const pandocSource = `/*\n${parserNotices}\n*/\nglobalThis.ChatExporterMarkdownIt = (() => {
+    const module = { exports: {} };
+    const exports = module.exports;
+    ${markdownParserSource}
+    return module.exports;
+})();\n\n${imageArchiveSource}\n\n${pandocWriterSource}`;
 const { version } = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
 const checkOnly = process.argv.includes('--check');
 if (!engineSource.includes(`const ENGINE_VERSION = '${version}';`)) {
@@ -22,6 +34,8 @@ function runner(provider, format) {
 
     // Set to false to omit ChatGPT's per-answer reasoning/progress updates.
     const INCLUDE_REASONING = true;
+
+${format === 'pandoc' ? indent(pandocSource, 4) : ''}
 
 ${indent(engineSource, 4)}
 
@@ -80,17 +94,16 @@ function userscriptHeader(name, version, description, fileName) {
     // listing went stale at a higher version number, so installs from GitHub
     // must carry their own update/download URLs to keep updating from GitHub.
     const rawUrl = `https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/${fileName}`;
+    const local = fileName === 'chatgpt-pandoc-exporter.user.js';
     return `// ==UserScript==
 // @name         ${name}
-// @namespace    https://github.com/rashidazarang/chatgpt-chat-exporter
+// @namespace    ${local ? 'local.chatgpt-exporter.pandoc' : 'https://github.com/rashidazarang/chatgpt-chat-exporter'}
 // @version      ${version}
 // @description  ${description}
 // @author       rashidazarang
 // @homepageURL  https://github.com/rashidazarang/chatgpt-chat-exporter
 // @supportURL   https://github.com/rashidazarang/chatgpt-chat-exporter/issues
-// @downloadURL  ${rawUrl}
-// @updateURL    ${rawUrl}
-// @match        https://chat.openai.com/*
+${local ? '' : `// @downloadURL  ${rawUrl}\n// @updateURL    ${rawUrl}\n`}// @match        https://chat.openai.com/*
 // @match        https://chatgpt.com/*
 // @match        https://chatgpt.com/c/*
 // @match        https://chat.com/*
@@ -104,6 +117,8 @@ function userscriptHeader(name, version, description, fileName) {
 function userscript(name, description, fileName) {
     return `${userscriptHeader(name, version, description, fileName)}(() => {
     'use strict';
+
+${indent(pandocSource, 4)}
 
 ${indent(engineSource, 4)}
 
@@ -126,6 +141,7 @@ function indent(value, spaces) {
 
 const outputs = new Map([
     ['exporter-markdown.js', runner('chatgpt', 'markdown')],
+    ['exporter-pandoc.js', runner('chatgpt', 'pandoc')],
     ['exporter-html.js', runner('chatgpt', 'html')],
     ['exporter-pdf.js', runner('chatgpt', 'pdf')],
     ['gemini-exporter-markdown.js', runner('gemini', 'markdown')],
@@ -134,6 +150,11 @@ const outputs = new Map([
         'ChatGPT Chat Exporter - Markdown',
         'Export ChatGPT conversations to Markdown or PDF from the native conversation menus',
         'chatgpt-markdown-exporter.user.js'
+    )],
+    ['chatgpt-pandoc-exporter.user.js', userscript(
+        'ChatGPT Exporter - Pandoc 本地版',
+        'Export complete conversations to Pandoc JSON with local images and a resource manifest',
+        'chatgpt-pandoc-exporter.user.js'
     )],
     ['chatgpt-pdf-exporter.user.js', userscript(
         'ChatGPT Chat Exporter - PDF',

@@ -154,6 +154,10 @@
             createMenuItem(doc, 'Export to PDF', ICONS.pdf, () => {
                 closeShareMenu(doc);
                 actions.exportPdf();
+            }),
+            createMenuItem(doc, 'Export to Pandoc JSON', ICONS.download, () => {
+                closeShareMenu(doc);
+                actions.exportPandoc();
             })
         );
 
@@ -302,6 +306,8 @@
             // when Share itself is hidden.
             shareItem.insertAdjacentElement('afterend', pdfItem);
             shareItem.insertAdjacentElement('afterend', markdownItem);
+            pdfItem.insertAdjacentElement('afterend', cloneNativeItem(doc, template,
+                'Export to Pandoc JSON', 'pandoc', actions.exportPandoc));
         }
     }
 
@@ -454,6 +460,7 @@
             copyLink: options.copyLink || (() => doc.defaultView.navigator.clipboard.writeText(doc.defaultView.location.href)),
             exportMarkdown: options.exportMarkdown || (() => exportSafely('markdown')),
             exportPdf: options.exportPdf || (() => exportSafely('pdf')),
+            exportPandoc: options.exportPandoc || (() => exportSafely('pandoc')),
             openNativeShare: options.openNativeShare || (() => {
                 if (!lastShareButton) return;
                 bypassNativeShare = true;
@@ -560,6 +567,7 @@
             doc.defaultView.ChatExporter = {
                 markdown: () => actions.exportMarkdown(),
                 pdf: () => actions.exportPdf(),
+                pandoc: () => actions.exportPandoc(),
                 showLauncher: () => {
                     state.forced = true;
                     state.launcherDelay = 0;
