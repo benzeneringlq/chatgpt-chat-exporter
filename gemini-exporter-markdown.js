@@ -3481,12 +3481,12 @@
             return dataUrl ? { dataUrl, size: bytes.byteLength } : null;
         }
 
-        function canvasImageBytes(element, doc, options, maxBytes) {
+        function canvasImageBytes(element, doc, options, maxBytes, scale = 1) {
             const win = getWindow(doc);
             const timeout = attachmentRequestTimeout(doc, options);
             if (timeout <= 0) return Promise.resolve({ error: 'DEADLINE' });
-            const width = element?.naturalWidth || element?.width || 0;
-            const height = element?.naturalHeight || element?.height || 0;
+            const width = Math.round((element?.naturalWidth || element?.width || 0) * scale);
+            const height = Math.round((element?.naturalHeight || element?.height || 0) * scale);
             if (!width || !height) return Promise.resolve({ error: 'CANVAS_UNAVAILABLE' });
             if (!Number.isFinite(width * height) || width * height > (options.maxCanvasPixels ?? 16 * 1024 * 1024)) return Promise.resolve({ error: 'PIXEL_LIMIT' });
             return new Promise(resolve => {
@@ -3522,6 +3522,21 @@
             });
         }
 
+        // An SVG's natural size is its viewBox (Chrome gives a width-less root a
+        // 150px height), which would print the diagram's labels at ~6pt. Rasterize
+        // at up to 2x, capped so a huge viewBox still fits the canvas budget.
+        function svgRasterScale(bytes, image) {
+            const natural = Math.max(image?.naturalWidth || 0, image?.naturalHeight || 0);
+            let head = '';
+            try { head = new TextDecoder().decode(bytes.slice(0, 4096)); } catch { return 2; }
+            const box = /viewBox\s*=\s*["']\s*[-\d.eE]+[\s,]+[-\d.eE]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(head);
+            const longest = box ? Math.max(Number(box[1]), Number(box[2])) : 0;
+            const desired = Number.isFinite(longest) && longest > 0 ? Math.min(2 * longest, 1600) : 0;
+            // The browser may size a width-less root smaller than its viewBox, so
+            // scale from the measured image, not from the viewBox alone.
+            return natural > 0 && desired > 0 ? desired / natural : 2;
+        }
+
         // SVG is decoded only in an image context, never inserted as document
         // markup. Archive a static PNG so neither Typst nor the reader needs to run
         // browser code. Object URLs and temporary elements are always released.
@@ -3543,7 +3558,7 @@
                 };
                 const timer = win.setTimeout(() => finish({ error: 'TIMEOUT' }), timeout);
                 image.onload = async () => {
-                    const result = await canvasImageBytes(image, doc, options, maxBytes);
+                    const result = await canvasImageBytes(image, doc, options, maxBytes, svgRasterScale(bytes, image));
                     finish(result);
                 };
                 image.onerror = () => finish({ error: 'INVALID_IMAGE' });

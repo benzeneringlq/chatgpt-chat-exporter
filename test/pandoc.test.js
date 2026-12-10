@@ -25,6 +25,28 @@ test('native Markdown SVG data images become resources while data links remain i
     assert.equal(nodes(blocks, 'Link').length, 0);
 });
 
+test('a fenced SVG diagram becomes an image resource instead of printed source', () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 220"><rect width="340" height="220"/></svg>';
+    const blocks = writer.fromMarkdown('Before\n\n```svg\n' + svg + '\n```\n\nAfter');
+    assert.equal(nodes(blocks, 'CodeBlock').length, 0);
+    const diagram = nodes(blocks, 'Image')[0];
+    assert.ok(diagram, 'the diagram is an Image node');
+    assert.equal(decodeURIComponent(diagram.c[2][0].replace(/^data:image\/svg\+xml;charset=utf-8,/, '')), svg);
+    assert.deepEqual(diagram.c[0][2], [['width', '100%']], 'the figure is told its width, so neither writer lets it overflow');
+    assert.deepEqual(blocks.map(item => item.t), ['Para', 'Para', 'Para']);
+});
+
+test('only a complete SVG document in an svg fence is a diagram', () => {
+    const partial = writer.fromMarkdown('```svg\n<svg viewBox="0 0 1 1">\n```');
+    assert.equal(nodes(partial, 'Image').length, 0);
+    assert.equal(nodes(partial, 'CodeBlock').length, 1);
+    const html = writer.fromMarkdown('```html\n<svg xmlns="http://www.w3.org/2000/svg"/>');
+    assert.equal(nodes(html, 'Image').length, 0);
+    assert.equal(nodes(html, 'CodeBlock').length, 1);
+    const prolog = writer.fromMarkdown('```SVG\n<?xml version="1.0"?>\n<!-- chart -->\n<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>\n```');
+    assert.equal(nodes(prolog, 'Image').length, 1);
+});
+
 test('message headings are H1, body headings shift once, code and source messages stay unchanged', () => {
     const messages = [message('# Question', 'user'), message('# Result\n\n## Detail\n\n###### Deep\n\n```python\n# comment\nprint("# Heading")\n```')];
     const before = JSON.stringify(messages);
@@ -162,6 +184,34 @@ test('payload AST preserves native Markdown without any scroll or HTML intermedi
     assert.equal(requests.filter(url => url.startsWith('/backend-api/conversation/')).length, 1);
     assert.match(progress.at(-1).lastPreview, /Answer/);
     assert.doesNotMatch(progress.at(-1).lastPreview, /object Object/);
+});
+
+test('a payload SVG diagram is rasterized at 2x and saved with the export', async t => {
+    const dom = page(t, '', 'https://chatgpt.com/c/diagram');
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 220"><rect width="340" height="220"/></svg>';
+    backend(dom, ['Draw it', 'Here:\n\n```svg\n' + svg + '\n```']);
+    const drawn = [];
+    const bytes = Buffer.from(png.split(',')[1], 'base64');
+    const create = dom.window.document.createElement.bind(dom.window.document);
+    dom.window.URL.createObjectURL = () => 'blob:svg';
+    dom.window.URL.revokeObjectURL = () => {};
+    dom.window.Image = class {
+        get tagName() { return 'IMG'; }
+        get naturalWidth() { return 232; }
+        get naturalHeight() { return 150; }
+        set src(value) { dom.window.setTimeout(() => this.onload?.(), 0); }
+    };
+    dom.window.document.createElement = name => name === 'canvas'
+        ? { tagName: 'CANVAS', width: 0, height: 0,
+            getContext: () => ({ drawImage: (_image, x, y, width, height) => drawn.push(x, y, width, height) }),
+            toBlob: callback => callback({ size: bytes.length, arrayBuffer: async () => bytes }) }
+        : create(name);
+    const result = await exportAst(dom);
+    assert.deepEqual(drawn, [0, 0, 680, 440], 'the 340x220 viewBox is drawn at 2x');
+    assert.equal(result.files.filter(file => file.path === 'images/image-001.png').length, 1);
+    assert.deepEqual(Buffer.from(result.files.find(file => file.path === 'images/image-001.png').data), bytes);
+    assert.equal(nodes(JSON.parse(result.content), 'Image')[0].c[2][0], 'images/image-001.png');
+    assert.doesNotMatch(result.content, /<svg|CodeBlock/);
 });
 
 test('a readable interface reply reaches the AST from the record, with no page and no program', async t => {

@@ -76,6 +76,48 @@ exports `conf` and is applied as `#show: doc => conf(...)`. Read
 variable this writer supports (`margin`, `paper`, `font`, `codefont`,
 `mathfont`, `fontsize`, `lang`, `region`, `linestretch`, …).
 
+## User messages and diagrams
+
+A fenced code block whose language is `svg` and whose content is a complete
+`<svg>…</svg>` document is a diagram, not source: the exporter rewrites it to an
+Image node and the image archive rasterizes it to `images/image-NNN.png`, at up
+to 2× its `viewBox` so labels stay readable in print. Both engines then draw the
+figure. A fence that only mentions SVG, or an unclosed one, stays a code block.
+
+Every message body is a `Div` with `role="user"` or `role="assistant"` (the H1
+above it carries the same role). A Lua filter can style prompts without touching
+the AST; this one uses ChatGPT's `#EAF3FD` background and shrinks the images a
+user sent to 45%:
+
+```lua
+function Div(el)
+  if el.attributes.role ~= 'user' then return nil end
+  el = el:walk({ Image = function(img) img.attributes.width = '45%'; return img end })
+  if FORMAT:match 'typst' then
+    local out = pandoc.Blocks({ pandoc.RawBlock('typst',
+      '#block(width: 100%, fill: rgb("#EAF3FD"), inset: (x: 10pt, y: 8pt), radius: 6pt, stroke: none)[') })
+    out:extend(el.content)
+    out:insert(pandoc.RawBlock('typst', ']'))
+    return out
+  end
+  local out = pandoc.Blocks({ pandoc.RawBlock('latex', '\\begin{chatprompt}') })
+  out:extend(el.content)
+  out:insert(pandoc.RawBlock('latex', '\\end{chatprompt}'))
+  return out
+end
+```
+
+For xelatex, define the `chatprompt` environment in a header file
+(`--include-in-header=user-style.tex`):
+
+```tex
+\usepackage[most]{tcolorbox}
+\definecolor{chatpromptbg}{RGB}{234,243,253}
+\newtcolorbox{chatprompt}{enhanced, breakable, colback=chatpromptbg,
+  colframe=chatpromptbg, boxrule=0pt, arc=2mm, left=3mm, right=3mm,
+  top=2mm, bottom=2mm}
+```
+
 ## Math
 
 Typst knows `\not` but not LaTeX's `\centernot`. Pandoc does not stop: it warns

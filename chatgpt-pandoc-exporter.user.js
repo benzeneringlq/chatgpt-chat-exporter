@@ -442,7 +442,22 @@
         const text = value => String(value || '').split(/(\s+)/).filter(Boolean)
             .map(part => /^\s+$/.test(part) ? node('Space') : node('Str', part));
         const para = value => node('Para', typeof value === 'string' ? text(value) : value);
-        const code = (value, language = '') => node('CodeBlock', [attr('', language ? [language] : []), value]);
+        // An answer can draw its figure as a fenced SVG document. Only a whole,
+        // closed <svg> element in an `svg` fence is a diagram; code that merely
+        // mentions SVG stays code. The data URL is rasterized by the image
+        // archive (fetchArchiveImage), so both Typst and LaTeX get real pixels.
+        const svgDocument = /^\s*(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*(?:<!DOCTYPE[^>]*>\s*)?<svg[\s>][\s\S]*<\/svg>\s*$/i;
+        function svgDiagram(value, language) {
+            if (!/^svg$/i.test(language) || !svgDocument.test(value)) return null;
+            try {
+                const source = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(value)}`;
+                // width is honoured by both writers, so a large diagram cannot
+                // overflow the page and a small one still reads as a figure.
+                return node('Para', [node('Image', [attr('', [], [['width', '100%']]), text('Diagram'), [source, '']])]);
+            } catch { return null; }
+        }
+        const code = (value, language = '') => svgDiagram(value, language) ||
+            node('CodeBlock', [attr('', language ? [language] : []), value]);
         const safeLink = value => {
             const normalized = String(value || '').replace(/[\s\u0000-\u001f]/g, '');
             return Boolean(normalized) && (!/^[a-z][a-z0-9+.-]*:/i.test(normalized) || /^(?:https?:|mailto:|sandbox:)/i.test(normalized));
@@ -4231,12 +4246,12 @@
             return dataUrl ? { dataUrl, size: bytes.byteLength } : null;
         }
 
-        function canvasImageBytes(element, doc, options, maxBytes) {
+        function canvasImageBytes(element, doc, options, maxBytes, scale = 1) {
             const win = getWindow(doc);
             const timeout = attachmentRequestTimeout(doc, options);
             if (timeout <= 0) return Promise.resolve({ error: 'DEADLINE' });
-            const width = element?.naturalWidth || element?.width || 0;
-            const height = element?.naturalHeight || element?.height || 0;
+            const width = Math.round((element?.naturalWidth || element?.width || 0) * scale);
+            const height = Math.round((element?.naturalHeight || element?.height || 0) * scale);
             if (!width || !height) return Promise.resolve({ error: 'CANVAS_UNAVAILABLE' });
             if (!Number.isFinite(width * height) || width * height > (options.maxCanvasPixels ?? 16 * 1024 * 1024)) return Promise.resolve({ error: 'PIXEL_LIMIT' });
             return new Promise(resolve => {
@@ -4272,6 +4287,21 @@
             });
         }
 
+        // An SVG's natural size is its viewBox (Chrome gives a width-less root a
+        // 150px height), which would print the diagram's labels at ~6pt. Rasterize
+        // at up to 2x, capped so a huge viewBox still fits the canvas budget.
+        function svgRasterScale(bytes, image) {
+            const natural = Math.max(image?.naturalWidth || 0, image?.naturalHeight || 0);
+            let head = '';
+            try { head = new TextDecoder().decode(bytes.slice(0, 4096)); } catch { return 2; }
+            const box = /viewBox\s*=\s*["']\s*[-\d.eE]+[\s,]+[-\d.eE]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(head);
+            const longest = box ? Math.max(Number(box[1]), Number(box[2])) : 0;
+            const desired = Number.isFinite(longest) && longest > 0 ? Math.min(2 * longest, 1600) : 0;
+            // The browser may size a width-less root smaller than its viewBox, so
+            // scale from the measured image, not from the viewBox alone.
+            return natural > 0 && desired > 0 ? desired / natural : 2;
+        }
+
         // SVG is decoded only in an image context, never inserted as document
         // markup. Archive a static PNG so neither Typst nor the reader needs to run
         // browser code. Object URLs and temporary elements are always released.
@@ -4293,7 +4323,7 @@
                 };
                 const timer = win.setTimeout(() => finish({ error: 'TIMEOUT' }), timeout);
                 image.onload = async () => {
-                    const result = await canvasImageBytes(image, doc, options, maxBytes);
+                    const result = await canvasImageBytes(image, doc, options, maxBytes, svgRasterScale(bytes, image));
                     finish(result);
                 };
                 image.onerror = () => finish({ error: 'INVALID_IMAGE' });

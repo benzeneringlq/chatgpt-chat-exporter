@@ -10,7 +10,22 @@
     const text = value => String(value || '').split(/(\s+)/).filter(Boolean)
         .map(part => /^\s+$/.test(part) ? node('Space') : node('Str', part));
     const para = value => node('Para', typeof value === 'string' ? text(value) : value);
-    const code = (value, language = '') => node('CodeBlock', [attr('', language ? [language] : []), value]);
+    // An answer can draw its figure as a fenced SVG document. Only a whole,
+    // closed <svg> element in an `svg` fence is a diagram; code that merely
+    // mentions SVG stays code. The data URL is rasterized by the image
+    // archive (fetchArchiveImage), so both Typst and LaTeX get real pixels.
+    const svgDocument = /^\s*(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*(?:<!DOCTYPE[^>]*>\s*)?<svg[\s>][\s\S]*<\/svg>\s*$/i;
+    function svgDiagram(value, language) {
+        if (!/^svg$/i.test(language) || !svgDocument.test(value)) return null;
+        try {
+            const source = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(value)}`;
+            // width is honoured by both writers, so a large diagram cannot
+            // overflow the page and a small one still reads as a figure.
+            return node('Para', [node('Image', [attr('', [], [['width', '100%']]), text('Diagram'), [source, '']])]);
+        } catch { return null; }
+    }
+    const code = (value, language = '') => svgDiagram(value, language) ||
+        node('CodeBlock', [attr('', language ? [language] : []), value]);
     const safeLink = value => {
         const normalized = String(value || '').replace(/[\s\u0000-\u001f]/g, '');
         return Boolean(normalized) && (!/^[a-z][a-z0-9+.-]*:/i.test(normalized) || /^(?:https?:|mailto:|sandbox:)/i.test(normalized));
