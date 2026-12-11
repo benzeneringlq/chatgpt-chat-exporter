@@ -118,6 +118,33 @@ For xelatex, define the `chatprompt` environment in a header file
   top=2mm, bottom=2mm}
 ```
 
+## Emitting Typst or LaTeX source
+
+`--pdf-engine` compiles in one step. To keep editable source instead, ask for the
+writer and a standalone document. Image targets in the AST are already relative
+(`images/image-NNN.png`), so copy `images/` beside the source and compile from
+that directory:
+
+```sh
+mkdir -p out/images
+cp -R images/. out/images/
+pandoc conversation.json --from=json --resource-path=. -t typst -s \
+  --lua-filter=style-user.lua -o out/conversation.typ
+```
+
+For LaTeX, use `-t latex -s` together with the `chatprompt` header file above:
+
+```sh
+pandoc conversation.json --from=json --resource-path=. -t latex -s \
+  --lua-filter=style-user.lua --include-in-header=user-style.tex \
+  -V CJKmainfont="PingFang SC" -V monofont="PingFang SC" \
+  -V geometry:margin=0.5cm -o out/conversation.tex
+```
+
+The result is a directory, not a file: `conversation.typ` (or `.tex`) plus
+`images/`. Typst compiles it with `typst compile conversation.typ`; LaTeX needs
+`xelatex conversation.tex` twice, and its `.aux`/`.log` stay in that directory.
+
 ## Math
 
 Typst knows `\not` but not LaTeX's `\centernot`. Pandoc does not stop: it warns
